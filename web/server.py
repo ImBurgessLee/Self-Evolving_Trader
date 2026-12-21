@@ -11,6 +11,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    _EXTRA_LIB = Path(__file__).resolve().parents[2] / "galaxy_ui_lib"
+    if _EXTRA_LIB.is_dir() and str(_EXTRA_LIB) not in sys.path:
+        sys.path.insert(0, str(_EXTRA_LIB))
+
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 from sim import config as C
 from sim.config import CYCLES
+from web.ashare_routes import router as ashare_router
 from web.card_browser import browse_cards
 from web.live import LiveEngine, saved_market
 
@@ -157,6 +165,7 @@ def api_stream():
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+app.include_router(ashare_router)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 if BINANCE_GUIDE.exists():
     app.mount("/binance-guide", StaticFiles(directory=BINANCE_GUIDE, html=True), name="binance-guide")

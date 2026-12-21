@@ -1,0 +1,273 @@
+"""A 股主板现货执行规则与交易成本模型。
+
+规则要点：
+- 仅做多（long_only=True），禁止融券/做空开仓
+- T+1 交收：买入当日（trade_date <= entry_trade_date）禁止任何平仓（止损/TP1/TP2/反向平仓/超时）
+- 涨跌停与停牌检查：一字涨停或成交价超涨停禁止买入；一字跌停或停牌无成交禁止卖出
+- 隔夜/开盘跳空按真实开盘价成交（更差止损或更优止盈）
+- 非对称交易成本：买入佣金+过户费+滑点；卖出佣金+印花税+过户费+滑点
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+def _has_field(bar: Any, key: str) -> bool:
+    try:
+        return key in bar
+    except TypeError:
+        return False
+
+
+def _get_field(bar: Any, key: str, default=None):
+    if not _has_field(bar, key):
+        return default
+    return bar[key]
+
+
+def _get_float(bar: Any, key: str) -> float | None:
+    val = _get_field(bar, key, None)
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _get_int(bar: Any, key: str) -> int | None:
+    f = _get_float(bar, key)
+    return int(f) if f is not None else None
+
+
+@dataclass(frozen=True)
+class AShareCosts:
+    """A 股主板现货交易成本（单位：bp = 0.01%）。"""
+    buy_commission: float = 2.5
+    sell_commission: float = 2.5
+    sell_stamp_duty: float = 5.0
+    transfer_fee: float = 0.1
+    slippage: float = 5.0
+
+    def __post_init__(self):
+        if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
+            raise ValueError("A股交易成本必须为有限非负基点数")
+
+    @property
+    def buy_rate(self) -> float:
+        return (self.buy_commission + self.transfer_fee + self.slippage) / 10000.0
+
+    @property
+    def sell_rate(self) -> float:
+        return (self.sell_commission + self.sell_stamp_duty + self.transfer_fee + self.slippage) / 10000.0
+
+    def cost_R(self, pos, exit_px: float, risk: float) -> float:
+        """按非对称费率计算整笔交易成本折算的 R 值。"""
+        if risk <= 0:
+            return 0.0
+        buy_cost = float(pos.entry) * self.buy_rate
+        if pos.half_closed:
+            sell_notional = 0.5 * float(pos.tp1) + 0.5 * float(exit_px)
+        else:
+            sell_notional = float(exit_px)
+        sell_cost = sell_notional * self.sell_rate
+        return (buy_cost + sell_cost) / float(risk)
+
+
+def _is_suspended_or_no_vol(bar: Any) -> bool:
+    susp = _get_field(bar, "is_suspended", False)
+    if susp is not None:
+        try:
+            if not (isinstance(susp, float) and math.isnan(susp)) and bool(susp):
+                return True
+        except (TypeError, ValueError):
+            pass
+    for col in ("volume", "tick_volume"):
+        if _has_field(bar, col):
+            v = _get_float(bar, col)
+            if v is not None and v <= 0:
+                return True
+    return False
+
+
+def _get_limit_up(bar: Any) -> float | None:
+    for key in ("limit_up", "high_limited"):
+        val = _get_float(bar, key)
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def _get_limit_down(bar: Any) -> float | None:
+    for key in ("limit_down", "low_limited"):
+        val = _get_float(bar, key)
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+class AShareRules:
+    """A 股主板现货撮合与风控规则适配器。"""
+    long_only: bool = True
+    t_plus_1: bool = True
+    limit_check: bool = True
+    gap_open_fill: bool = True
+
+    def can_open(self, side: str) -> bool:
+        return side == "buy"
+
+    def is_locked_t1(self, pos, bar: Any) -> bool:
+        entry_td = getattr(pos, "entry_trade_date", None)
+        if entry_td is None or not _has_field(bar, "trade_date"):
+            return False
+        bar_td = _get_int(bar, "trade_date")
+        if bar_td is None:
+            return False
+        return bar_td <= int(entry_td)
+
+    def is_buy_blocked(self, order, bar: Any) -> tuple[bool, str]:
+        if _is_suspended_or_no_vol(bar):
+            return True, "停牌或无成交"
+        if not self.limit_check:
+            return False, ""
+        hi_lim = _get_limit_up(bar)
+        if hi_lim is not None:
+            bar_open = _get_float(bar, "open")
+            bar_low = _get_float(bar, "low")
+            if bar_open is not None and bar_low is not None:
+                if bar_open >= hi_lim - 1e-6 and bar_low >= hi_lim - 1e-6:
+                    return True, "一字涨停无法买入"
+            if float(order.entry) > hi_lim + 1e-6:
+                return True, "挂单价超过涨停价"
+        return False, ""
+
+    def is_sell_blocked(self, bar: Any) -> tuple[bool, str]:
+        if _is_suspended_or_no_vol(bar):
+            return True, "停牌或无成交"
+        if not self.limit_check:
+            return False, ""
+        lo_lim = _get_limit_down(bar)
+        if lo_lim is not None:
+            bar_open = _get_float(bar, "open")
+            bar_high = _get_float(bar, "high")
+            if bar_open is not None and bar_high is not None:
+                if bar_open <= lo_lim + 1e-6 and bar_high <= lo_lim + 1e-6:
+                    return True, "跌停无法卖出"
+        return False, ""
+
+    def fill_price(self, order, bar: Any) -> float | None:
+        if not self.can_open(order.side):
+            return None
+        blocked, _ = self.is_buy_blocked(order, bar)
+        if blocked:
+            return None
+        bar_open = float(bar["open"])
+        bar_high = float(bar["high"])
+        bar_low = float(bar["low"])
+        entry = float(order.entry)
+        if order.kind == "stop":
+            if bar_open >= entry:
+                fill = bar_open
+            elif bar_high >= entry:
+                fill = entry
+            else:
+                return None
+        elif order.kind == "limit":
+            if bar_open <= entry:
+                fill = bar_open
+            elif bar_low <= entry:
+                fill = entry
+            else:
+                return None
+        else:
+            return None
+        if self.limit_check:
+            hi_lim = _get_limit_up(bar)
+            if hi_lim is not None and fill > hi_lim + 1e-6:
+                return None
+        return float(fill)
+
+    def exit_check(self, pos, bar: Any, bar_time: int, *, exit_order=None,
+                   use_ticks: bool = False, settled_at: int | None = None) -> tuple[bool, float | None, str]:
+        from .engine import _do_half_tp1
+
+        if self.t_plus_1 and self.is_locked_t1(pos, bar):
+            return False, None, "T+1锁仓"
+        sell_blocked, sell_reason = self.is_sell_blocked(bar)
+        if sell_blocked:
+            return False, None, sell_reason
+
+        bar_open = float(bar["open"])
+        bar_high = float(bar["high"])
+        bar_low = float(bar["low"])
+
+        sl_px = float(pos.sl)
+        sl_outcome = "止损"
+        rev_target_px: float | None = None
+
+        # A股仅做多：只允许 sell 方向反向平仓挂单
+        if exit_order is not None and pos.side == "buy" and exit_order.side == "sell":
+            rev_entry = float(exit_order.entry)
+            if exit_order.kind == "stop":
+                # 卖出突破止损：开盘若已跌破触发价，按开盘价成交；否则按触发价
+                rev_px = min(rev_entry, bar_open) if self.gap_open_fill else rev_entry
+                if rev_px > pos.sl:
+                    sl_px, sl_outcome = rev_px, "反向平仓"
+            elif exit_order.kind == "limit":
+                rev_target_px = rev_entry
+
+        rev_before_tp1 = (rev_target_px is not None and rev_target_px <= pos.tp1)
+
+        # 1) 开盘/隔夜跳空检查
+        if self.gap_open_fill:
+            if bar_open <= sl_px:
+                return True, bar_open, ("隔夜跳空止损" if bar_open < pos.sl else sl_outcome)
+            if not pos.half_closed and rev_before_tp1 and bar_open >= rev_target_px:
+                return True, bar_open, "反向平仓"
+            if not pos.half_closed and bar_open >= pos.tp1:
+                _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at, exit_px=bar_open)
+                if pos.tp2 == pos.tp1 or bar_open >= pos.tp2:
+                    return True, bar_open, "跳空止盈"
+            elif pos.half_closed:
+                tp_px, tp_outcome = float(pos.tp2), "止盈"
+                if rev_target_px is not None and rev_target_px < pos.tp2:
+                    tp_px, tp_outcome = rev_target_px, "反向平仓"
+                if bar_open >= tp_px:
+                    return True, bar_open, ("跳空止盈" if tp_outcome == "止盈" else tp_outcome)
+
+        # 2) 盘中极值检查（同根保守止损优先）
+        if not pos.half_closed:
+            hit_sl = bar_low <= sl_px
+            if rev_before_tp1:
+                hit_rev = bar_high >= rev_target_px
+                if hit_sl:
+                    return True, sl_px, sl_outcome
+                if hit_rev:
+                    return True, rev_target_px, "反向平仓"
+                return False, None, ""
+            hit_tp1 = bar_high >= pos.tp1
+            if hit_sl:
+                return True, sl_px, sl_outcome
+            if hit_tp1:
+                _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at)
+            else:
+                return False, None, ""
+
+        # 已平半仓（或本根开盘/盘中刚平 TP1）
+        if pos.tp2 == pos.tp1:
+            return True, float(pos.tp2), "止盈"
+
+        tp_px, tp_outcome = float(pos.tp2), "止盈"
+        if rev_target_px is not None and rev_target_px < pos.tp2:
+            tp_px, tp_outcome = rev_target_px, "反向平仓"
+
+        hit_sl = bar_low <= sl_px
+        hit_tp = bar_high >= tp_px
+        if hit_sl:
+            return True, sl_px, sl_outcome
+        if hit_tp:
+            return True, tp_px, tp_outcome
+        return False, None, ""

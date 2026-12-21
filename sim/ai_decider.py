@@ -17,12 +17,18 @@ _LOG = logging.getLogger(__name__)
 
 class AIDecider:
     def __init__(self, card_provider=None, around_time: int | None = None,
-                 max_tokens_plan=None, max_tokens_decide=None, temperature=0.3):
+                 max_tokens_plan=None, max_tokens_decide=None, temperature=0.3,
+                 *, prompt_builder=None, state_formatter=None,
+                 daily_provider=None, sector_context: dict | None = None):
         self.card_provider = card_provider
         self.around_time = around_time
         self.mtp = max_tokens_plan
         self.mtd = max_tokens_decide
         self.temp = temperature
+        self.prompt_builder = prompt_builder
+        self.state_formatter = state_formatter
+        self.daily_provider = daily_provider
+        self.sector_context = sector_context
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
@@ -109,10 +115,17 @@ class AIDecider:
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
+        pb = self.prompt_builder if self.prompt_builder is not None else P
+        plan_fn = pb.build_plan_prompt
+        plan_sig = inspect.signature(plan_fn).parameters
         plan_kw = {"min_gap": min_width, "atr": atr, "extra": self._extra("plan")}
-        if "include_flow" in inspect.signature(P.build_plan_prompt).parameters:
+        if "include_flow" in plan_sig:
             plan_kw["include_flow"] = inc_flow
-        system, user = P.build_plan_prompt(warmup, **plan_kw)       # 辅助数据放在最新K线之前
+        if "daily_df" in plan_sig and self.daily_provider is not None:
+            plan_kw["daily_df"] = self.daily_provider(warmup)
+        if "sector_ctx" in plan_sig and self.sector_context is not None:
+            plan_kw["sector_ctx"] = self.sector_context
+        system, user = plan_fn(warmup, **plan_kw)       # 辅助数据放在最新K线之前
 
         self._begin_turn("plan", system, user)
         d, raw = self._ask_json(system, user, self.mtp, "plan")
@@ -181,7 +194,20 @@ class AIDecider:
             if self.market_context and 'market_context' in inspect.signature(self.card_provider).parameters:
                 kwargs['market_context'] = self.market_context
             cards_text = self.card_provider(cycle, self.around_time, **kwargs) or ""
-        state_text = P.state_to_text(state)
+        if self.state_formatter is not None:
+            cur_td = None
+            if "trade_date" in ctx.columns and len(ctx) > 0 and pd.notna(ctx["trade_date"].iloc[-1]):
+                cur_td = int(ctx["trade_date"].iloc[-1])
+            try:
+                sf_params = inspect.signature(self.state_formatter).parameters
+                if "current_trade_date" in sf_params:
+                    state_text = self.state_formatter(state, current_trade_date=cur_td)
+                else:
+                    state_text = self.state_formatter(state)
+            except (TypeError, ValueError):
+                state_text = self.state_formatter(state)
+        else:
+            state_text = P.state_to_text(state)
         # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
         atr = 0.0
         try:
@@ -191,10 +217,17 @@ class AIDecider:
         min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
+        pb = self.prompt_builder if self.prompt_builder is not None else P
+        dec_fn = pb.build_decide_prompt
+        dec_sig = inspect.signature(dec_fn).parameters
         dec_kw = {"min_tp1_pts": min_tp1_pts, "atr": atr, "extra": self._extra(mode)}
-        if "include_flow" in inspect.signature(P.build_decide_prompt).parameters:
+        if "include_flow" in dec_sig:
             dec_kw["include_flow"] = inc_flow
-        system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text, **dec_kw)
+        if "daily_df" in dec_sig and self.daily_provider is not None:
+            dec_kw["daily_df"] = self.daily_provider(ctx)
+        if "sector_ctx" in dec_sig and self.sector_context is not None:
+            dec_kw["sector_ctx"] = self.sector_context
+        system, user = dec_fn(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
         self._begin_turn(phase, system, user, cards_text)

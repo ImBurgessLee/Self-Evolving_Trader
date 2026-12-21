@@ -51,6 +51,13 @@ def compute_labels(ep: dict, df: pd.DataFrame) -> dict:
     # 不死等未来数据（回测里 df 足够长，min 不改变结果）。
     end_bar = min(ep["start_index"] + C.MAX_BARS, len(df) - 1)
     seg = df.iloc[fill_bar + 1:end_bar + 1]
+    is_ashare_t1 = bool(ep.get("meta", {}).get("ashare")) and "trade_date" in df.columns
+    fill_trade_date = None
+    if is_ashare_t1 and 0 <= fill_bar < len(df):
+        raw_td = df["trade_date"].iloc[fill_bar]
+        if pd.notna(raw_td):
+            fill_trade_date = int(raw_td)
+            seg = seg[seg["trade_date"].astype(int) > fill_trade_date]
     if len(seg) == 0:
         return {}
 

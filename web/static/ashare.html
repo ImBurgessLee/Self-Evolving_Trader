@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-color-scheme="cn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Self-Evolving Trader · A股工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/ashare.css?v=2" />
+  <script src="/static/vendor/lightweight-charts.js"></script>
+</head>
+<body>
+  <div class="bg-layers" aria-hidden="true">
+    <div class="bg-glow bg-glow-1"></div>
+    <div class="bg-glow bg-glow-2"></div>
+    <div class="bg-grid"></div>
+    <div class="bg-vignette"></div>
+  </div>
+
+  <div class="app">
+    <!-- ============ 顶栏 ============ -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-svg" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="as-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#131924"/><stop offset="50%" stop-color="#080C13"/><stop offset="100%" stop-color="#10151F"/>
+              </linearGradient>
+              <linearGradient id="as-rim" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#F5DCA0"/><stop offset="45%" stop-color="#B68E45"/><stop offset="100%" stop-color="#F2D28B"/>
+              </linearGradient>
+              <linearGradient id="as-c3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FF6B86"/><stop offset="100%" stop-color="#D92D51"/></linearGradient>
+            </defs>
+            <polygon points="44.1,16 83.9,16 112,44.1 112,83.9 83.9,112 44.1,112 16,83.9 16,44.1" fill="url(#as-bg)" stroke="url(#as-rim)" stroke-width="3"/>
+            <g transform="translate(64, 69.2)">
+              <line x1="-26.8" y1="19.4" x2="26.8" y2="19.4" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1.2"/>
+              <line x1="-15.7" y1="-7.4" x2="-15.7" y2="16.6" stroke="#16C784" stroke-width="2.2"/>
+              <rect x="-20" y="-0.9" width="8.6" height="12.2" fill="#16C784"/>
+              <line x1="0" y1="-20.3" x2="0" y2="10.2" stroke="#F2D28B" stroke-width="2.2"/>
+              <rect x="-4.3" y="-12.9" width="8.6" height="16.8" fill="#F2D28B"/>
+              <line x1="15.7" y1="-28.6" x2="15.7" y2="1.8" stroke="#FF4D6D" stroke-width="2.2"/>
+              <rect x="11.4" y="-22.2" width="8.6" height="17.8" fill="url(#as-c3)"/>
+              <polyline points="-24.9,15.7 -7.4,8.3 8.3,-5.5 24.9,-25.8" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/>
+            </g>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>SELF-EVOLVING TRADER <span class="brand-tag">A股工作台</span></h1>
+          <p>脱敏选股 · 价格行为 · 防未来审计 · 经验进化</p>
+        </div>
+      </div>
+
+      <div class="top-controls">
+        <div class="seg-group" id="splitGroup" role="group" aria-label="数据集筛选">
+          <button type="button" class="seg-btn active" data-split="all">全部</button>
+          <button type="button" class="seg-btn" data-split="train">训练 2021-2024</button>
+          <button type="button" class="seg-btn" data-split="test">测试 2025-2026</button>
+        </div>
+
+        <select id="episodeSelect" class="sel episode-sel" aria-label="选择回放局">
+          <option value="">暂无回放局</option>
+        </select>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" id="colorToggle" class="pill-btn" title="切换A股红涨绿跌 / 国际绿涨红跌">
+          <span class="swatch-pair"><i class="sw-up"></i><i class="sw-dn"></i></span>
+          <span id="colorToggleLabel">红涨绿跌</span>
+        </button>
+
+        <button type="button" id="scaleToggle" class="pill-btn scale-btn" title="切换真实股价(¥) 与 AI看到的100基准脱敏视角">
+          <span id="scaleToggleLabel">真实¥</span>
+        </button>
+
+        <button type="button" id="auditPill" class="audit-pill neutral" title="点击查看防作弊审计详情">
+          <i class="audit-dot"></i>
+          <span id="auditPillText">待审计</span>
+        </button>
+
+        <button type="button" id="configBtn" class="icon-btn" title="配置大模型 API 参数">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>模型</span>
+        </button>
+
+        <button type="button" id="runBtn" class="primary-btn">
+          <svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>运行回测</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- ============ KPI 概览条 ============ -->
+    <section class="kpi-strip" aria-label="汇总指标">
+      <div class="kpi-card">
+        <span class="kpi-label">回放局数 (训练 / 测试)</span>
+        <div class="kpi-val" id="kpiEpisodes">0 / 0</div>
+        <div class="kpi-sub" id="kpiCache">缓存待就绪</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">胜率 (Win Rate)</span>
+        <div class="kpi-val" id="kpiWinRate">—</div>
+        <div class="kpi-sub" id="kpiWinSub">净R &gt; 0 占比</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">平均净 R</span>
+        <div class="kpi-val" id="kpiNetR">—</div>
+        <div class="kpi-sub" id="kpiGrossR">毛R —</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">平均成本 R</span>
+        <div class="kpi-val muted-val" id="kpiCostR">—</div>
+        <div class="kpi-sub">印花税 + 佣金 + 过户 + 滑点</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">选股 10日超额</span>
+        <div class="kpi-val" id="kpiExcess10">—</div>
+        <div class="kpi-sub" id="kpiExcess20">20日超额 —</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">交易经验卡</span>
+        <div class="kpi-val" id="kpiTradingCards">0</div>
+        <div class="kpi-sub">5 类市场周期</div>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">选股经验卡</span>
+        <div class="kpi-val" id="kpiSelectionCards">0</div>
+        <div class="kpi-sub" id="kpiModelInfo">模型 —</div>
+      </div>
+    </section>
+
+    <!-- ============ 主工作区 ============ -->
+    <main class="main">
+      <!-- 左侧图表与回放控制 -->
+      <section class="left">
+        <!-- 60m 主图 -->
+        <div class="panel chart-panel main-chart-panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title">
+              <span class="ph-tag">60m</span>
+              <span id="chartStockLabel">未选择回放局</span>
+              <span class="scale-chip" id="chartScaleBadge">¥ 真实股价</span>
+            </div>
+            <div class="legend">
+              <span><i style="--c:var(--ema)"></i>EMA20</span>
+              <span><i style="--c:var(--res)"></i>阻力带</span>
+              <span><i style="--c:var(--sup)"></i>支撑带</span>
+              <span><i style="--c:var(--entry)"></i>入场</span>
+              <span><i style="--c:var(--sl)"></i>止损</span>
+              <span><i style="--c:var(--tp)"></i>止盈</span>
+              <span><b class="vl" style="--c:var(--ev-order)"></b>挂单</span>
+              <span><b class="vl" style="--c:var(--ev-fill)"></b>成交</span>
+              <span><b class="vl" style="--c:var(--ev-tp1)"></b>TP1半仓</span>
+              <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
+            </div>
+            <div class="ph-meta" id="chartStepMeta">—</div>
+          </div>
+          <div class="chart-wrap">
+            <div id="mainChart" class="chart-box"></div>
+            <canvas id="overlayCanvas" class="overlay-canvas"></canvas>
+            <div id="emptyState" class="empty-state">
+              <div class="empty-icon">📈</div>
+              <h3>尚未加载 A 股回放局</h3>
+              <p>点击右上角「运行回测」快速生成模拟回放局（支持 Dummy 演练模式与 AI 实盘决策模式），或从下拉框切换历史局。</p>
+              <button type="button" id="emptyRunBtn" class="primary-btn">立即运行回测</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 副图：1d 日线大周期 vs 60m 成交量 -->
+        <div class="panel chart-panel sub-chart-panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title">
+              <span class="ph-tag ph-tag-2" id="subChartTag">1d</span>
+              <span id="subChartTitle">日线大周期（零未来截断）</span>
+              <span class="safe-chip" id="subSafeChip">仅显示已收盘</span>
+            </div>
+            <div class="seg-group seg-sm" id="subModeGroup" role="group" aria-label="副图模式">
+              <button type="button" class="seg-btn active" data-sub="1d">1d 日线</button>
+              <button type="button" class="seg-btn" data-sub="vol">60m 成交量</button>
+            </div>
+          </div>
+          <div class="chart-wrap sub-wrap">
+            <div id="subChart" class="chart-box"></div>
+            <canvas id="subOverlayCanvas" class="overlay-canvas"></canvas>
+          </div>
+        </div>
+
+        <!-- 底部回放控制条 -->
+        <div class="panel playback-bar">
+          <div class="pb-btns">
+            <button type="button" class="pb-btn" id="pbFirst" title="跳到第一步">⏮</button>
+            <button type="button" class="pb-btn" id="pbPrev" title="上一步 (←)">◀ <span>上一步</span></button>
+            <button type="button" class="pb-btn pb-play" id="pbPlay" title="播放 / 暂停 (Space)">▶ <span>播放</span></button>
+            <button type="button" class="pb-btn" id="pbNext" title="下一步 (→)"><span>下一步</span> ▶</button>
+            <button type="button" class="pb-btn" id="pbLast" title="跳到最后一步">⏭</button>
+          </div>
+
+          <div class="pb-slider-wrap">
+            <input type="range" id="pbSlider" min="0" max="0" value="0" step="1" aria-label="回放进度" />
+          </div>
+
+          <div class="pb-info">
+            <select id="pbSpeed" class="sel sel-sm" title="播放速度">
+              <option value="1400">0.5x</option>
+              <option value="800" selected>1x</option>
+              <option value="350">2x</option>
+            </select>
+            <span class="pb-badge" id="pbStepBadge">0 / 0</span>
+            <span class="pb-time-ai" id="pbRelLabel" title="AI看到的脱敏相对时间">—</span>
+            <span class="pb-time-real" id="pbRealLabel" title="人工核对用真实交易日期">—</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧 5 Tab 面板 -->
+      <aside class="panel side">
+        <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+        <nav class="side-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="selection" role="tab">选股</button>
+          <button type="button" class="tab-btn" data-tab="decision" role="tab">决策</button>
+          <button type="button" class="tab-btn" data-tab="position" role="tab">持仓</button>
+          <button type="button" class="tab-btn" data-tab="timeline" role="tab">时间线</button>
+          <button type="button" class="tab-btn" data-tab="audit" role="tab">经验与审计</button>
+        </nav>
+
+        <div class="side-body">
+          <!-- Tab 1: 选股 -->
+          <div class="tab-pane active" id="tab-selection">
+            <div class="hint-empty">请先选择或运行一局回放以查看选股池与 AI 论证。</div>
+          </div>
+
+          <!-- Tab 2: 决策 -->
+          <div class="tab-pane" id="tab-decision">
+            <div class="hint-empty">请先选择或运行一局回放以查看逐棒决策。</div>
+          </div>
+
+          <!-- Tab 3: 持仓 -->
+          <div class="tab-pane" id="tab-position">
+            <div class="hint-empty">请先选择或运行一局回放以查看持仓、成本拆分与路径极值。</div>
+          </div>
+
+          <!-- Tab 4: 时间线 -->
+          <div class="tab-pane" id="tab-timeline">
+            <div class="hint-empty">暂无时间线步骤。</div>
+          </div>
+
+          <!-- Tab 5: 经验与审计 -->
+          <div class="tab-pane" id="tab-audit">
+            <div class="subtab-bar">
+              <button type="button" class="subtab-btn active" data-subtab="trading">交易卡</button>
+              <button type="button" class="subtab-btn" data-subtab="selection">选股卡</button>
+              <button type="button" class="subtab-btn" data-subtab="prompt">防作弊审计</button>
+            </div>
+            <div id="auditSubContent" class="subtab-content"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- ============ 运行回测弹窗 ============ -->
+  <dialog id="runDialog" class="modal">
+    <form method="dialog" class="modal-head">
+      <div>
+        <h2>运行 A 股回测批次</h2>
+        <p>后台守护线程执行 <code>ashare.backtest.run_backtest_batch</code>，完成后可一键加载。</p>
+      </div>
+      <button type="button" class="modal-close" data-close="runDialog" aria-label="关闭">✕</button>
+    </form>
+    <div class="modal-body">
+      <div class="form-grid">
+        <label class="field">
+          <span>数据集 (Split)</span>
+          <select id="runSplit" class="sel">
+            <option value="train">训练集 (train · 2021-2024)</option>
+            <option value="test">测试集 (test · 2025-2026)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>局数 (1 - 50)</span>
+          <input type="number" id="runEpisodes" class="txt" min="1" max="50" value="3" />
+        </label>
+        <label class="field">
+          <span>决策器 (Decider)</span>
+          <select id="runDecider" class="sel">
+            <option value="dummy">Dummy（零成本演练 / 验证链路）</option>
+            <option value="ai">AI（调用已配置大模型）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>随机种子 (Seed)</span>
+          <input type="number" id="runSeed" class="txt" value="42" />
+        </label>
+      </div>
+
+      <div class="job-box" id="jobBox">
+        <div class="job-head">
+          <span id="jobStatusLabel">空闲就绪</span>
+          <span class="mono" id="jobProgressText">0 / 0</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="jobProgressBar" style="width:0%"></div>
+        </div>
+        <div class="job-logs mono" id="jobLogs">等待启动任务...</div>
+        <div id="jobErrorBox" class="job-error" hidden></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="loadLatestBtn" class="icon-btn" hidden>加载最新局</button>
+      <button type="button" class="icon-btn" data-close="runDialog">关闭</button>
+      <button type="button" id="startRunBtn" class="primary-btn">开始运行</button>
+    </div>
+  </dialog>
+
+  <!-- ============ 模型设置弹窗 ============ -->
+  <dialog id="configDialog" class="modal">
+    <div class="modal-head">
+      <div>
+        <h2>大模型 API 配置</h2>
+        <p>读写本地 <code>sim.llm</code> 运行时覆盖（API Key 仅脱敏显示，留空保留原值）。</p>
+      </div>
+      <button type="button" class="modal-close" data-close="configDialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-stack">
+        <label class="field">
+          <span>API Base URL</span>
+          <input type="text" id="cfgBase" class="txt" placeholder="https://api.openai.com/v1" />
+        </label>
+        <label class="field">
+          <span>Model 名称</span>
+          <input type="text" id="cfgModel" class="txt" placeholder="gpt-4o / deepseek-chat ..." />
+        </label>
+        <label class="field">
+          <span>API Key（留空不修改）</span>
+          <input type="password" id="cfgKey" class="txt" placeholder="未设置" autocomplete="off" />
+          <small class="field-hint" id="cfgKeyHint">当前状态：—</small>
+        </label>
+      </div>
+      <div id="cfgFeedback" class="cfg-feedback" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="icon-btn" data-close="configDialog">取消</button>
+      <button type="button" id="saveCfgBtn" class="primary-btn">保存配置</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/ashare.js?v=2"></script>
+</body>
+</html>

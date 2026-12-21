@@ -41,6 +41,16 @@ web/*.tmp
 # 本地启动脚本（含本机路径，不开源）；公开的通用启动器除外
 *.bat
 !start_trader.bat
+!start_ashare.bat
+
+# A股回测数据与运行产物
+data/
+episodes_ashare/
+knowledge/cards_ashare/
+knowledge/selection_cards/
+*.sqlite
+*.sqlite-*
+*.sqlite3*
 
 # 回放验证工具（不开源，仅本地）
 web/replay_live.py
