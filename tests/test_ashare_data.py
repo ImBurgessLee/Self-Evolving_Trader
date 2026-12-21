@@ -25,6 +25,7 @@ from ashare.galaxy_data import (
     select_pilot_codes,
 )
 from ashare.selection_cards import SelectionCardStore
+from ashare.backtest import ashare_context_similarity, extract_ashare_card_context
 from sim.ai_decider import AIDecider
 from sim.engine import BarDecision, EpisodeState, Order, Position, ZonePlan
 
@@ -105,6 +106,16 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(len(C.SELECTION_REGIMES), 4)
         self.assertEqual(C.TZ_CN.utcoffset(None), datetime.timedelta(hours=8))
 
+    def test_self_evolving_card_constants(self) -> None:
+        self.assertEqual(C.CARDS_PER_SIDE, 5)
+        self.assertEqual(C.CARD_WIN_R, 0.0)
+        self.assertEqual(C.CARD_LOSS_R, 0.0)
+        self.assertEqual(C.COMPRESS_TRIGGER, 45)
+        self.assertEqual(C.COMPRESS_KEEP, 30)
+        self.assertEqual(C.SELECTION_COMPRESS_TRIGGER, 40)
+        self.assertEqual(C.SELECTION_COMPRESS_KEEP, 24)
+        self.assertEqual(C.OVERLAP_EXCLUDE_DAYS, 0)
+
     def test_is_mainboard(self) -> None:
         valid = [
             "600519.SH", "601318.SH", "603288.SH", "605499.SH",
@@ -127,6 +138,77 @@ class TestConfig(unittest.TestCase):
         for code in invalid:
             with self.subTest(code=code):
                 self.assertFalse(C.is_mainboard(code))
+
+
+class TestAshareCardContext(unittest.TestCase):
+    """Unit-free, strictly causal card context used by similarity retrieval."""
+
+    def _frames(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+        rows60 = []
+        for i in range(25):
+            px = 100.0 + i * 0.5
+            rows60.append({
+                "time": i, "close_time": i + 1,
+                "trade_date": 20240102 + i // 4,
+                "open": px - 0.2, "high": px + 0.5, "low": px - 0.5, "close": px,
+                "volume": 1000.0 if i < 19 else 2000.0,
+                "atr": 1.0, "ema20": px - 1.0,
+            })
+        rows1d = [
+            {"trade_date": 20240102 + i, "close": 100.0 + i, "ema20": 100.0}
+            for i in range(5)
+        ]
+        return pd.DataFrame(rows60), pd.DataFrame(rows1d)
+
+    def test_context_is_causal_and_unit_free(self) -> None:
+        df60, df1d = self._frames()
+        pre_state = {
+            "position": {"side": "buy", "entry": 100.0, "sl": 97.0,
+                         "tp1": 104.0, "tp2": 108.0, "half_closed": True},
+            "pending": {"kind": "stop", "side": "buy", "entry": 101.0,
+                        "sl": 98.0, "tp1": 105.0, "tp2": 109.0},
+            "t1_locked": True,
+        }
+        ctx = extract_ashare_card_context(
+            df60, df1d,
+            zone={"upper": 120.0, "lower": 100.0},
+            sector_ctx={"market_regime": "震荡偏强", "sector_rank": 1, "sector_total": 9},
+            pre_state=pre_state,
+            rel_label="D0 10:30",
+        )
+        self.assertEqual(ctx["market_regime"], "震荡偏强")
+        self.assertEqual(ctx["sector_rank_bucket"], "top")
+        self.assertEqual(ctx["daily_trend"], "up")
+        self.assertAlmostEqual(ctx["dist_ema20_atr"], 1.0, places=6)
+        self.assertAlmostEqual(ctx["zone_pos"], 0.6, places=6)
+        self.assertAlmostEqual(ctx["vol_ratio"], round(2000.0 / 1300.0, 3), places=6)
+        self.assertTrue(ctx["has_position"])
+        self.assertTrue(ctx["has_pending"])
+        self.assertTrue(ctx["half_closed"])
+        self.assertTrue(ctx["t1_locked"])
+        self.assertEqual(ctx["session_slot"], "10:30")
+        dumped = json.dumps(ctx, ensure_ascii=False)
+        self.assertNotIn("20240102", dumped)
+        self.assertNotIn("trade_date", dumped)
+        self.assertNotIn("600", dumped)
+
+    def test_similarity_scales_and_group_average(self) -> None:
+        query = {
+            "daily_trend": "up", "dist_ema20_atr": 0.0, "zone_pos": 0.0,
+            "vol_ratio": 1.0, "has_position": False,
+        }
+        exact = dict(query)
+        self.assertEqual(ashare_context_similarity(query, exact), 1.0)
+        half = dict(query, dist_ema20_atr=1.0, zone_pos=0.5, vol_ratio=1.75)
+        sim = ashare_context_similarity(query, half)
+        # daily_trend + has_position exact = 1; numerics are 0.5 each.
+        self.assertAlmostEqual(sim, 0.75, places=6)
+        self.assertEqual(ashare_context_similarity(query, None), 0.0)
+        self.assertEqual(ashare_context_similarity({}, exact), 0.0)
+        self.assertEqual(
+            ashare_context_similarity(query, dict(query, daily_trend="down")) < 1.0,
+            True,
+        )
 
 
 class TestCalendar(unittest.TestCase):

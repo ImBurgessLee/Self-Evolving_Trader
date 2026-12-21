@@ -159,6 +159,41 @@ class AShareRules:
     t_plus_1: bool = True
     limit_check: bool = True
     gap_open_fill: bool = True
+    # 跳空开盘成交后的实际 TP1 盈亏比下限：低于该值说明挂单已被跳空毁掉，
+    # 不再按更差的跳空价开仓（真实执行与反事实共用同一条规则）。
+    min_gap_fill_rr: float = 0.5
+
+    def __init__(self, *, min_gap_fill_rr: float = 0.5):
+        self.min_gap_fill_rr = float(min_gap_fill_rr)
+
+    def _gap_invalidation_reason(self, order, bar_open: float) -> str:
+        """开盘跳空后挂单是否已失去风控意义；返回撤单原因，空串表示仍有效。
+
+        统一真实执行（_process）与反事实（_passive_R）的失效口径，避免两套规则。
+        """
+        if order is None:
+            return ""
+        try:
+            kind = order.kind
+            entry = float(order.entry)
+            sl = float(order.sl)
+            tp1 = float(order.tp1)
+        except (AttributeError, TypeError, ValueError):
+            return ""
+        if kind == "stop" and bar_open >= entry:
+            if tp1 > 0 and bar_open >= tp1:
+                return "开盘跳空越过TP1，挂单失效撤单"
+            if bar_open > entry and sl > 0 and tp1 > 0:
+                risk = bar_open - sl
+                reward = tp1 - bar_open
+                if risk <= 0 or (reward / risk) < float(self.min_gap_fill_rr):
+                    actual_rr = (reward / risk) if risk > 0 else 0.0
+                    return (f"开盘跳空后实际TP1盈亏比({actual_rr:.2f})"
+                            f"低于风控下限({self.min_gap_fill_rr:g})，挂单失效撤单")
+        if kind == "limit" and bar_open <= entry:
+            if sl > 0 and bar_open <= sl:
+                return "开盘跳空跌破止损，挂单失效撤单"
+        return ""
 
     def can_open(self, side: str) -> bool:
         return side == "buy"
@@ -238,7 +273,11 @@ class AShareRules:
                 return None
         else:
             return None
-        # 跳空越过结构位：开仓即失效，不按更差价格成交。
+        # 跳空越过结构位 / 跳空成交后 TP1 实际盈亏比低于风控下限：
+        # 开仓即失效，不按更差价格成交（与 is_order_gap_invalidated 同一口径）。
+        if self._gap_invalidation_reason(order, bar_open):
+            return None
+        # 非法挂单（entry 已在 TP1 之上/止损之下）即使盘中成交也不接受。
         if order.kind == "stop" and order.tp1 > 0 and fill >= float(order.tp1):
             return None
         if order.kind == "limit" and order.sl > 0 and fill <= float(order.sl):
@@ -256,13 +295,9 @@ class AShareRules:
         if _is_suspended_or_no_vol(bar):
             return False, ""
         bar_open = float(bar["open"])
-        entry = float(order.entry)
-        if order.kind == "stop" and bar_open >= entry and order.tp1 > 0 \
-                and bar_open >= float(order.tp1):
-            return True, "开盘跳空越过TP1，挂单失效撤单"
-        if order.kind == "limit" and bar_open <= entry and order.sl > 0 \
-                and bar_open <= float(order.sl):
-            return True, "开盘跳空跌破止损，挂单失效撤单"
+        reason = self._gap_invalidation_reason(order, bar_open)
+        if reason:
+            return True, reason
         return False, ""
 
     def exit_check(self, pos, bar: Any, bar_time: int, *, exit_order=None,
@@ -304,14 +339,21 @@ class AShareRules:
                 return True, bar_open, "反向平仓"
             if not pos.half_closed and bar_open >= pos.tp1:
                 _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at, exit_px=bar_open)
-                if pos.tp2 == pos.tp1 or bar_open >= pos.tp2:
+                # 同一根开盘已越过 TP1：剩半仓若开盘也已满足目标，立即按开盘价出场。
+                # 跳空时同一根 K 线的盘中低点发生在成交之后，绝不能回头再判 SL。
+                if pos.tp2 == pos.tp1:
                     return True, bar_open, "跳空止盈"
+                rem_px, rem_outcome = float(pos.tp2), "跳空止盈"
+                if rev_target_px is not None and rev_target_px <= pos.tp2:
+                    rem_px, rem_outcome = float(rev_target_px), "反向平仓"
+                if bar_open >= rem_px:
+                    return True, bar_open, rem_outcome
             elif pos.half_closed:
-                tp_px, tp_outcome = float(pos.tp2), "止盈"
-                if rev_target_px is not None and rev_target_px < pos.tp2:
-                    tp_px, tp_outcome = rev_target_px, "反向平仓"
+                tp_px, tp_outcome = float(pos.tp2), "跳空止盈"
+                if rev_target_px is not None and rev_target_px <= pos.tp2:
+                    tp_px, tp_outcome = float(rev_target_px), "反向平仓"
                 if bar_open >= tp_px:
-                    return True, bar_open, ("跳空止盈" if tp_outcome == "止盈" else tp_outcome)
+                    return True, bar_open, tp_outcome
 
         # 2) 盘中极值检查（同根保守止损优先）
         if not pos.half_closed:
@@ -336,7 +378,7 @@ class AShareRules:
             return True, float(pos.tp2), "止盈"
 
         tp_px, tp_outcome = float(pos.tp2), "止盈"
-        if rev_target_px is not None and rev_target_px < pos.tp2:
+        if rev_target_px is not None and rev_target_px <= pos.tp2:
             tp_px, tp_outcome = rev_target_px, "反向平仓"
 
         hit_sl = bar_low <= sl_px

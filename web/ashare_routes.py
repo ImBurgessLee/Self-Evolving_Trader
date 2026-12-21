@@ -363,7 +363,8 @@ def _load_trading_card_groups() -> dict[str, list[dict[str, Any]]]:
     if not TRADING_CARDS_DIR.is_dir():
         return groups
     for path in sorted(TRADING_CARDS_DIR.glob("*.jsonl")):
-        if path.name.startswith("."):
+        # 下划线开头是压缩日志等辅助文件，绝不能当成交易经验卡。
+        if path.name.startswith((".", "_")):
             continue
         stem = path.stem
         items = _read_jsonl(path)
@@ -378,7 +379,8 @@ def _load_selection_card_groups() -> dict[str, list[dict[str, Any]]]:
     if not SELECTION_CARDS_DIR.is_dir():
         return groups
     for path in sorted(SELECTION_CARDS_DIR.glob("*.jsonl")):
-        if path.name.startswith("."):
+        # 下划线开头是压缩日志等辅助文件，绝不能当成选股卡。
+        if path.name.startswith((".", "_")):
             continue
         items = _read_jsonl(path)
         if not items:

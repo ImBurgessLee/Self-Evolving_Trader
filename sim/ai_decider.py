@@ -18,7 +18,7 @@ _LOG = logging.getLogger(__name__)
 class AIDecider:
     def __init__(self, card_provider=None, around_time: int | None = None,
                  max_tokens_plan=None, max_tokens_decide=None, temperature=0.3,
-                 *, prompt_builder=None, state_formatter=None,
+                 *, enforce_min_tp1: bool = False, prompt_builder=None, state_formatter=None,
                  daily_provider=None, sector_context: dict | None = None,
                  pre_call_audit=None,
                  disable_legacy_replay_context: bool | None = None):
@@ -27,6 +27,7 @@ class AIDecider:
         self.mtp = max_tokens_plan
         self.mtd = max_tokens_decide
         self.temp = temperature
+        self.enforce_min_tp1 = bool(enforce_min_tp1)
         self.prompt_builder = prompt_builder
         self.state_formatter = state_formatter
         self.daily_provider = daily_provider
@@ -131,6 +132,7 @@ class AIDecider:
         self._observe(warmup)
         atr = float(warmup["atr"].iloc[-1])
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
+        unit = "归一化点" if self.prompt_builder is not None else "点"
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
         pb = self.prompt_builder if self.prompt_builder is not None else P
@@ -176,9 +178,9 @@ class AIDecider:
                     break
                 width_pts = upper - lower
                 extra_user = (extra_user +
-                    f"\n\n【重画区间】你上次给的区间只有 {width_pts:.2f} 点宽"
+                    f"\n\n【重画区间】你上次给的区间只有 {width_pts:.2f} {unit}宽"
                     f"（阻力 {upper:.2f} - 支撑 {lower:.2f}），太窄。规则要求支撑与阻力的距离"
-                    f"至少 {min_width:.2f} 点（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}），"
+                    f"至少 {min_width:.2f} {unit}（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}），"
                     f"否则 TP1 放到对侧也到不了最小盈利。请重新给出更宽的支撑阻力；"
                     f"若这段确实没有足够宽的结构，就判为铁丝网、给 skip 跳过。只输出 JSON。")
                 d2, raw2 = self._ask_json(system, extra_user, self.mtp, "plan")
@@ -194,8 +196,8 @@ class AIDecider:
             if skip == 0 and (upper - lower) < min_width:
                 skip = C.SKIP_MIN
                 d = dict(d)
-                d["reason"] = (f"区间仅 {upper - lower:.2f} 点宽，"
-                               f"不足 {min_width:.2f} 点({C.MIN_TP1_ATR} ATR)，按铁丝网跳过")
+                d["reason"] = (f"区间仅 {upper - lower:.2f} {unit}宽，"
+                               f"不足 {min_width:.2f} {unit}({C.MIN_TP1_ATR} ATR)，按铁丝网跳过")
 
         self.last_cycle = cycle
         self._end_turn()
@@ -210,8 +212,18 @@ class AIDecider:
         cards_text = ""
         if self.card_provider is not None:
             kwargs = {}
-            if self.market_context and 'market_context' in inspect.signature(self.card_provider).parameters:
+            try:
+                cp_params = inspect.signature(self.card_provider).parameters
+            except (TypeError, ValueError):
+                cp_params = {}
+            if self.market_context and 'market_context' in cp_params:
                 kwargs['market_context'] = self.market_context
+            # A 股 card_provider 可用 ctx/state 现算因果上下文做相似案例检索；
+            # 旧的 2/3 参数签名不含这两个名字时保持完全不变。
+            if 'ctx' in cp_params:
+                kwargs['ctx'] = ctx
+            if 'state' in cp_params:
+                kwargs['state'] = state
             cards_text = self.card_provider(cycle, self.around_time, **kwargs) or ""
         if self.state_formatter is not None:
             cur_td = None
@@ -234,6 +246,7 @@ class AIDecider:
         except Exception:
             atr = 0.0
         min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
+        unit = "归一化点" if self.prompt_builder is not None else "点"
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
         pb = self.prompt_builder if self.prompt_builder is not None else P
@@ -265,14 +278,32 @@ class AIDecider:
                 if tp1_pts >= min_tp1_pts:
                     break
                 extra_user = (extra_user +
-                    f"\n\n【重挑 TP1】你上次给的 TP1={tp1}，离入场只有 {tp1_pts:.2f} 点，"
-                    f"不够。规则要求 TP1 距入场至少 {min_tp1_pts:.2f} 点"
+                    f"\n\n【重挑 TP1】你上次给的 TP1={tp1}，离入场只有 {tp1_pts:.2f} {unit}，"
+                    f"不够。规则要求 TP1 距入场至少 {min_tp1_pts:.2f} {unit}"
                     f"（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}）。"
                     f"请把 TP1 放到更远的结构目标重做这次决策，其它字段照常，只输出 JSON。")
                 d2, raw2 = self._ask_json(system, extra_user, self.mtd, phase)
                 if d2 is None:
                     break
                 d, raw = d2, raw2
+        # 硬性 TP1 下限：所有重试仍不足时直接拒绝开仓，而不是把风险留给撮合。
+        if self.enforce_min_tp1 and d is not None and atr > 0 and state.position is None:
+            if d.get("action") in ("place_stop", "place_limit"):
+                entry_v, tp1_v = _f(d.get("entry")), _f(d.get("tp1"))
+                if entry_v > 0 and tp1_v > 0 and abs(tp1_v - entry_v) < min_tp1_pts:
+                    d = dict(d)
+                    d["action"] = "hold"
+                    d["side"] = ""
+                    d["entry"] = 0.0
+                    d["sl"] = 0.0
+                    d["tp1"] = 0.0
+                    d["tp2"] = 0.0
+                    d["reason"] = (
+                        f"TP1 距入场仅 {abs(tp1_v - entry_v):.2f} {unit}，"
+                        f"不足最小要求 {min_tp1_pts:.2f} {unit}"
+                        f"({C.MIN_TP1_ATR} ATR)，硬性拒绝开仓。"
+                        + str(d.get("reason", ""))
+                    )
 
         self.last_trace.update(user=extra_user, raw_output=raw)
         self._end_turn()

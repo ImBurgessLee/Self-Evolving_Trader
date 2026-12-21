@@ -25,6 +25,7 @@ from sim.engine import (
     _do_half_tp1,
     run_episode,
 )
+from ashare import prompts as AP
 
 
 class _ScriptedDecider:
@@ -333,10 +334,10 @@ class TestAShareRulesAndEngine(unittest.TestCase):
     def test_gap_open_beyond_tp1_or_sl_cancels_fill(self):
         rules = AShareRules()
 
-        stop_order = Order("stop", "buy", entry=10.0, sl=9.0, tp1=10.5, tp2=12.0)
+        stop_order = Order("stop", "buy", entry=10.0, sl=9.0, tp1=11.5, tp2=13.0)
         self.assertIsNone(rules.fill_price(
             stop_order,
-            {"open": 10.8, "high": 11.0, "low": 10.7, "close": 10.9, "volume": 1000,
+            {"open": 11.8, "high": 12.0, "low": 11.7, "close": 11.9, "volume": 1000,
              "trade_date": 20240103},
         ))
         self.assertAlmostEqual(rules.fill_price(
@@ -1062,6 +1063,225 @@ class TestRound6ReverseExitAndReactionFailClosed(unittest.TestCase):
                     _contains_nan((step.get("extra") or {}).get("reaction")),
                     msg=f"{label} reaction={step.get('extra', {}).get('reaction')!r}",
                 )
+
+
+class TestTrackADesignRestoration(unittest.TestCase):
+    """Track A: unified gap invalidation, gap-through-target exits, review dates, hard TP1."""
+
+    def setUp(self):
+        self._saved = {k: getattr(C, k) for k in (
+            "WARMUP_BARS", "CONTEXT_BARS", "MAX_BARS", "MIN_TP1_ATR",
+            "USE_TICK_FOR_SAME_BAR")}
+        C.WARMUP_BARS = 5
+        C.CONTEXT_BARS = 5
+        C.MAX_BARS = 10
+        C.MIN_TP1_ATR = 1.0
+        C.USE_TICK_FOR_SAME_BAR = False
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(C, k, v)
+
+    def test_gap_up_buy_low_rr_invalidated_in_execution_and_passive(self):
+        rules = AShareRules()
+        self.assertEqual(rules.min_gap_fill_rr, 0.5)
+        order = Order("stop", "buy", entry=10.0, sl=9.0, tp1=11.5, tp2=13.0)
+        gap_bar = {
+            "open": 11.4, "high": 11.6, "low": 11.2, "close": 11.5,
+            "trade_date": 20240104, "volume": 1000,
+        }
+        # Actual gap RR = (11.5 - 11.4) / (11.4 - 9) = 0.042 < 0.5 -> stale order.
+        self.assertIsNone(rules.fill_price(order, gap_bar))
+        invalid, reason = rules.is_order_gap_invalidated(order, gap_bar)
+        self.assertTrue(invalid)
+        self.assertIn("盈亏比", reason)
+
+        # A modest gap (RR = 1.3 / 1.2 = 1.08) must still fill normally.
+        modest_bar = {
+            "open": 10.2, "high": 10.6, "low": 10.1, "close": 10.5,
+            "trade_date": 20240104, "volume": 1000,
+        }
+        self.assertFalse(rules.is_order_gap_invalidated(order, modest_bar)[0])
+        self.assertAlmostEqual(rules.fill_price(order, modest_bar), 10.2, places=6)
+
+        rows = _warmup_rows(6, 10.0, 20240102) + [
+            # idx 6: touches lower band -> place buy stop @ 10.0
+            {"open": 10.0, "high": 10.1, "low": 9.7, "close": 9.9, "trade_date": 20240103},
+            # idx 7: gaps to 11.4 -> degraded RR, order must be canceled immediately.
+            {"open": 11.4, "high": 11.6, "low": 11.2, "close": 11.5, "trade_date": 20240104},
+            # idx 8: would have filled the stale stop; it must NOT fill.
+            {"open": 10.0, "high": 10.3, "low": 9.9, "close": 10.2, "trade_date": 20240105},
+        ]
+        df = _make_df(rows)
+        dec = BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                          tp1=11.5, tp2=13.0)
+        ep = run_episode(
+            df, _ScriptedDecider(ZonePlan("上涨通道", 12.0, 9.0), [dec]),
+            "t_gap_low_rr", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        self.assertFalse(any(
+            (s.get("decision") or {}).get("action") == "filled" for s in ep.steps))
+        invalidated = [s for s in ep.steps if s.get("event") == "order_invalidated"]
+        self.assertEqual(len(invalidated), 1)
+        self.assertEqual(invalidated[0]["bar_index"], 7)
+        self.assertIn("盈亏比", invalidated[0]["reason"])
+
+        # Counterfactual path shares the exact same invalidation rule.
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 12.0, 9.0), []),
+            "t_gap_low_rr_pass", costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        st = EpisodeState(pending=order)
+        bars = [
+            {"time": 1, "open": 11.4, "high": 11.6, "low": 11.2, "close": 11.5,
+             "trade_date": 20240104, "volume": 1000},
+            {"time": 2, "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.2,
+             "trade_date": 20240105, "volume": 1000},
+        ]
+        self.assertEqual(runner._passive_R(st, bars), 0.0)
+
+    def test_gap_crossing_tp1_and_reverse_limit_exits_remaining_half_at_open(self):
+        rules = AShareRules()
+        pos = Position("buy", 10.0, 9.0, 12.0, 15.0, initial_risk=1.0,
+                       entry_trade_date=20240103)
+        exit_order = Order("limit", "sell", entry=13.0, sl=0.0, tp1=0.0, tp2=0.0)
+        # Gap opens above BOTH TP1=12 and the reverse limit sell @13, then trades
+        # down to 8.9 intrabar. The intrabar low happens AFTER the open fill, so
+        # the remaining half must exit at 14 with "反向平仓", never stop out at 9.
+        bar = {
+            "open": 14.0, "high": 14.2, "low": 8.9, "close": 10.0,
+            "trade_date": 20240104, "volume": 1000,
+        }
+        done, px, outcome = rules.exit_check(
+            pos, bar, 1700010000, exit_order=exit_order)
+        self.assertTrue(done)
+        self.assertAlmostEqual(px, 14.0, places=6)
+        self.assertEqual(outcome, "反向平仓")
+        self.assertTrue(pos.half_closed)
+        self.assertAlmostEqual(pos.tp1_exit_px, 14.0, places=6)
+        self.assertAlmostEqual(pos.realized_R, 0.5 * ((14.0 - 10.0) / 1.0), places=6)
+
+    def test_review_records_last_bar_trade_dates_and_pre_action_state(self):
+        rows = _warmup_rows(6, 10.0, 20240102) + [
+            # idx 6: place a stop order after touching the lower band.
+            {"open": 10.0, "high": 10.1, "low": 9.7, "close": 9.9, "trade_date": 20240103},
+            # idx 7: cancel; this is the reviewed action.
+            {"open": 9.8, "high": 9.9, "low": 9.6, "close": 9.7, "trade_date": 20240104},
+            # idx 8: re-zone / new order; reviews must extend through THIS last bar.
+            {"open": 9.8, "high": 9.9, "low": 9.7, "close": 9.8, "trade_date": 20240105},
+        ]
+        df = _make_df(rows)
+        decisions = [
+            BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                        tp1=11.5, tp2=12.5),
+            BarDecision("cancel", reason="signal gone"),
+            BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                        tp1=11.5, tp2=12.5, reason="rezone"),
+        ]
+        ep = run_episode(
+            df, _ScriptedDecider(ZonePlan("上涨通道", 12.0, 9.0), decisions),
+            "t_review_dates", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        cancel_step = next(
+            s for s in ep.steps if (s.get("decision") or {}).get("action") == "cancel")
+        extra = cancel_step["extra"]
+        pre = extra["pre_state"]
+        self.assertIsNone(pre["position"])
+        self.assertEqual(pre["pending"]["entry"], 10.0)
+        self.assertFalse(pre["t1_locked"])
+        self.assertFalse(pre["limit_down_locked"])
+
+        last_td = int(df.iloc[8]["trade_date"])
+        last_close_ts = int(df.iloc[8]["close_time"])
+        self.assertEqual(extra["counterfactual"]["end_trade_date"], last_td)
+        self.assertEqual(extra["counterfactual"]["end_time"], last_close_ts)
+        self.assertEqual(extra["reaction"]["through_trade_date"], last_td)
+        self.assertEqual(extra["reaction"]["through"], last_close_ts)
+        # Must be the LAST bar, not the earlier cancel bar.
+        self.assertNotEqual(last_td, int(df.iloc[7]["trade_date"]))
+
+        # pre_state must capture a T+1-locked pre-action position as well.
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+            "t_pre_state_locked", costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0)
+        runner.atr = 1.0
+        runner.upper_band = (10.5, 12.0)
+        runner.lower_band = (8.5, 10.0)
+        runner.active = True
+        runner.state = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.2, 12.0, initial_risk=1.0,
+            entry_trade_date=20240103,
+        ))
+        locked_df = _make_df(_warmup_rows(8, 10.0, 20240103))
+        self.assertTrue(runner.commit_decision(
+            locked_df, 7, BarDecision("modify", tp2=13.0)))
+        locked_pre = runner.ep.steps[-1]["extra"]["pre_state"]
+        self.assertTrue(locked_pre["t1_locked"])
+        self.assertIsNotNone(locked_pre["position"])
+        self.assertEqual(locked_pre["position"]["tp2"], 12.0)
+        self.assertIsNone(locked_pre["pending"])
+
+    def test_enforce_min_tp1_hard_reject_and_default_legacy_behavior(self):
+        df = _make_df(_warmup_rows(6, 100.0, 20240102), atr=1.0)
+        state = EpisodeState()
+        near_tp1_json = (
+            '{"action":"place_stop","side":"buy","entry":100.0,"sl":97.0,'
+            '"tp1":100.5,"tp2":105.0,"upper":105,"lower":95,'
+            '"cycle":"上涨通道","reason":"near"}'
+        )
+
+        def fake_chat(system, user, **kwargs):
+            return near_tp1_json, {"prompt_tokens": 1, "completion_tokens": 1}
+
+        with patch("sim.llm.chat", side_effect=fake_chat):
+            strict = AIDecider(prompt_builder=AP, enforce_min_tp1=True)
+            rejected = strict.decide(df, state)
+        self.assertEqual(rejected.action, "hold")
+        self.assertEqual((rejected.entry, rejected.sl, rejected.tp1, rejected.tp2),
+                         (0.0, 0.0, 0.0, 0.0))
+        self.assertIn("硬性拒绝开仓", rejected.reason)
+
+        with patch("sim.llm.chat", side_effect=fake_chat):
+            legacy = AIDecider(prompt_builder=AP)
+            kept = legacy.decide(df, state)
+        self.assertEqual(kept.action, "place_stop")
+        self.assertAlmostEqual(kept.tp1, 100.5, places=6)
+
+    def test_card_provider_receives_ctx_and_state_when_signature_accepts(self):
+        df = _make_df(_warmup_rows(6, 100.0, 20240102), atr=1.0)
+        state = EpisodeState()
+        seen = {}
+
+        def new_provider(cycle, around_time, ctx=None, state=None):
+            seen["cycle"] = cycle
+            seen["ctx"] = ctx
+            seen["state"] = state
+            return "CARD-CTX-STATE"
+
+        reply = ('{"action":"hold","reason":"wait"}',
+                 {"prompt_tokens": 1, "completion_tokens": 1})
+        with patch("sim.llm.chat", return_value=reply):
+            dec = AIDecider(card_provider=new_provider, prompt_builder=AP).decide(df, state)
+        self.assertEqual(dec.action, "hold")
+        self.assertIs(seen["ctx"], df)
+        self.assertIs(seen["state"], state)
+
+        # Legacy 2-arg providers must keep working unchanged.
+        legacy_seen = []
+
+        def legacy_provider(cycle, around_time):
+            legacy_seen.append((cycle, around_time))
+            return "CARD-LEGACY"
+
+        with patch("sim.llm.chat", return_value=reply):
+            legacy_dec = AIDecider(
+                card_provider=legacy_provider, prompt_builder=AP).decide(df, state)
+        self.assertEqual(legacy_dec.action, "hold")
+        self.assertEqual(len(legacy_seen), 1)
 
 
 if __name__ == "__main__":

@@ -507,6 +507,13 @@ class EpisodeRunner:
             bars = self._bars[offset:]
             if not bars:
                 continue
+            last_td = _bar_trade_date(bars[-1])
+            try:
+                last_close_ts = int(bars[-1].get(
+                    'close_time', int(bars[-1]['time']) + C.BASE_TF_SEC))
+            except (TypeError, ValueError, OverflowError):
+                # close_time 缺失/非法时退回本根时间+周期，绝不因复盘元数据中断整局。
+                last_close_ts = int(bars[-1]['time']) + C.BASE_TF_SEC
             # 行情反应相对决策收盘价，不等于实际持仓浮盈。只看下一次决策前的行情。
             origin = step['bar'][3]
             # 任一行情值缺失/非有限时不得写入 NaN reaction（例如末根 close=NaN）。
@@ -522,8 +529,10 @@ class EpisodeRunner:
                         'next_close_change': dc,
                         'next_high_change': dh,
                         'next_low_change': dl,
-                        'through': int(bars[-1].get('close_time', int(bars[-1]['time']) + C.BASE_TF_SEC)),
+                        'through': last_close_ts,
                     }
+                    if last_td is not None:
+                        step['extra']['reaction']['through_trade_date'] = last_td
             hold = self._passive_R(before, bars)
             # 最后一次有效动作后未再干预，直接复用实际净值（仅当净值存在），
             # 避免重复读取同根 tick；不可卖尾部 net_R=None 时按被动口径计算。
@@ -536,7 +545,10 @@ class EpisodeRunner:
                 # 无法平仓的尾部不伪造已实现反事实。
                 continue
             step['extra']['counterfactual'] = {
-                'action_R': action, 'hold_R': hold, 'delta_R': action - hold, 'bars': len(bars)}
+                'action_R': action, 'hold_R': hold, 'delta_R': action - hold,
+                'bars': len(bars), 'end_time': last_close_ts}
+            if last_td is not None:
+                step['extra']['counterfactual']['end_trade_date'] = last_td
             if after.pending and not before.pending and len(bars) > 1:
                 delayed = self._passive_R(after, bars[1:])
                 if delayed is not None and math.isfinite(delayed):
@@ -977,6 +989,20 @@ class EpisodeRunner:
                      "lower_band": list(self.lower_band)},
             "trace": trace, "manual": manual, "applied": before != st,
             "reverse_exit": reverse_exit,
+        }
+        pre_t1_locked = False
+        if (self.market_rules is not None and before.position is not None
+                and getattr(self.market_rules, "t_plus_1", False)):
+            try:
+                pre_t1_locked = bool(self.market_rules.is_locked_t1(before.position, bar))
+            except Exception:
+                # 规则异常无法证明已解锁 -> fail-closed 按锁仓记录。
+                pre_t1_locked = True
+        step_extra["pre_state"] = {
+            "position": asdict(before.position) if before.position is not None else None,
+            "pending": asdict(before.pending) if before.pending is not None else None,
+            "t1_locked": pre_t1_locked,
+            "limit_down_locked": self._last_sell_block == "跌停无法卖出",
         }
         if self._last_sell_block == "跌停无法卖出":
             step_extra["limit_down_locked"] = True

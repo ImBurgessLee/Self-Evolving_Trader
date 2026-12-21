@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from .anonymizer import audit_card_payload
-from .config import SELECTION_CARDS_DIR, SELECTION_REGIMES, TRAIN_END
+from .config import (
+    OVERLAP_EXCLUDE_DAYS,
+    SELECTION_CARDS_DIR,
+    SELECTION_COMPRESS_KEEP,
+    SELECTION_COMPRESS_TRIGGER,
+    SELECTION_REGIMES,
+    TRAIN_END,
+)
 
 _lock = threading.RLock()
 
@@ -87,14 +94,24 @@ _SCORE_KEYS: tuple[tuple[str, str], ...] = (
 
 def _primary_score(card: dict) -> tuple[float, str]:
     """统一主评分与其显式标签：20 日超额 > 10 日超额 > 其它 > 交易净 R。"""
+    score, _has_excess, label = _score_info(card)
+    return (score if score is not None else 0.0, label)
+
+
+def _score_info(card: dict) -> tuple[float | None, bool, str]:
+    """Return ``(score, has_excess, label)``.
+
+    ``has_excess`` distinguishes a percentage excess return from a fallback
+    ``net_R`` so the two units are NEVER compared numerically in one sort key.
+    """
     for key, label in _SCORE_KEYS:
         val = _forward_value(card, key)
         if val is not None:
-            return val, label
+            return float(val), True, label
     nr = _finite_number(card.get("net_R"))
     if nr is not None:
-        return float(nr), "交易净R"
-    return 0.0, "综合评分"
+        return float(nr), False, "交易净R"
+    return None, False, "综合评分"
 
 
 def _score_of(card: dict) -> float:
@@ -239,6 +256,143 @@ def _render_card_block(c: dict, i: int = 1) -> str:
     return "\n".join(parts)
 
 
+def _split_selection_cards(cards: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Exact-zero scores are neutral and never filed as wins or losses."""
+    wins: list[dict] = []
+    losses: list[dict] = []
+    neutral: list[dict] = []
+    for c in cards or []:
+        if not isinstance(c, dict):
+            continue
+        score, _has_excess, _label = _score_info(c)
+        if score is not None and score > 0:
+            wins.append(c)
+        elif score is not None and score < 0:
+            losses.append(c)
+        else:
+            neutral.append(c)
+    return wins, losses, neutral
+
+
+def _selection_sector(card: dict) -> str:
+    feats = card.get("features") if isinstance(card.get("features"), dict) else {}
+    return str(card.get("sector") or feats.get("sector") or "").strip()
+
+
+def _selection_slice(card: dict) -> str:
+    feats = card.get("features") if isinstance(card.get("features"), dict) else {}
+    return str(card.get("slice_tag") or feats.get("slice_tag") or "").strip()
+
+
+def _abs_score(card: dict) -> float:
+    score, _has_excess, _label = _score_info(card)
+    return abs(float(score)) if score is not None else 0.0
+
+
+def _score_sort_key(card: dict) -> tuple[int, float]:
+    """Scale-safe ranking key: excess-% cards always outrank fallback net_R ones.
+
+    ``excess_20d=1.0`` (%) and ``net_R=8.0`` live in different units, so they are
+    never compared as bare numbers: the unit flag dominates the abs value.
+    """
+    score, has_excess, _label = _score_info(card)
+    return (1 if has_excess else 0, abs(float(score)) if score is not None else 0.0)
+
+
+def _selection_source(card: dict) -> str:
+    """Compression bucket for a card: ``"ai"`` / ``"dummy"`` / ``"legacy"``."""
+    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    src = str(card.get("source") or meta.get("source") or "").strip().lower()
+    return src or "legacy"
+
+
+def _fallback_keep_selection(
+    side_cards: list[dict],
+    keep_n: int,
+) -> tuple[list[dict], list[dict], str]:
+    """Deterministic diversity fallback: sector > slice > |score|, evenly spaced.
+
+    P0-4: excess-% cards and fallback ``net_R`` cards are never compared in one
+    pool.  The top tier (excess %) is filled first, and ``net_R`` cards may only
+    use the slots the excess tier could not fill.
+    """
+    keep_n = max(0, int(keep_n))
+    if len(side_cards) <= keep_n:
+        return list(side_cards), [], "fallback(全留)"
+
+    def _diverse_pick(pool: list[dict], need: int) -> list[dict]:
+        """Pick up to ``need`` cards from one same-unit pool, sector/slice first."""
+        if need <= 0:
+            return []
+        ordered = sorted(pool, key=_score_sort_key, reverse=True)
+        picked: list[dict] = []
+        seen_ids: set[Any] = set()
+        seen_sectors: set[str] = set()
+        seen_slices: set[str] = set()
+
+        def _take(c: dict) -> None:
+            cid = c.get("card_id")
+            if cid in seen_ids:
+                return
+            seen_ids.add(cid)
+            picked.append(c)
+
+        for c in ordered:
+            if len(picked) >= need:
+                break
+            sec = _selection_sector(c)
+            if sec and sec not in seen_sectors:
+                seen_sectors.add(sec)
+                _take(c)
+        for c in ordered:
+            if len(picked) >= need:
+                break
+            sl = _selection_slice(c)
+            if sl and sl not in seen_slices:
+                seen_slices.add(sl)
+                _take(c)
+        if len(picked) < need:
+            rest = [c for c in ordered if c.get("card_id") not in seen_ids]
+            left = need - len(picked)
+            if left >= len(rest):
+                for c in rest:
+                    _take(c)
+            elif left > 0:
+                if left == 1:
+                    idxs = [0]
+                else:
+                    idxs = [round(i * (len(rest) - 1) / (left - 1)) for i in range(left)]
+                for i in idxs:
+                    _take(rest[i])
+        for c in ordered:
+            if len(picked) >= need:
+                break
+            _take(c)
+        return picked[:need]
+
+    # Strict two tiers: excess-% score first, net_R fallback only fills leftovers.
+    excess_cards = [c for c in side_cards if _score_info(c)[1]]
+    fallback_cards = [c for c in side_cards if not _score_info(c)[1]]
+    kept = _diverse_pick(excess_cards, keep_n)
+    if len(kept) < keep_n:
+        kept.extend(_diverse_pick(fallback_cards, keep_n - len(kept)))
+    kept = kept[:keep_n]
+    kept_ids = {c.get("card_id") for c in kept}
+    dropped = [c for c in side_cards if c.get("card_id") not in kept_ids]
+    return kept, dropped, "fallback(板块|切片|score)"
+
+
+def _append_jsonl(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 class SelectionCardStore:
     """按市场环境（regime）分文件存储选股经验卡。"""
 
@@ -278,6 +432,9 @@ class SelectionCardStore:
     def _path(self, regime: str) -> Path:
         return self.cards_dir / f"{_safe_regime(regime)}.jsonl"
 
+    def _archive_path(self, regime: str) -> Path:
+        return self.cards_dir / "compressed_out" / f"{_safe_regime(regime)}.jsonl"
+
     def _read_file(self, path: Path) -> list[dict]:
         if not path.exists():
             return []
@@ -309,6 +466,8 @@ class SelectionCardStore:
         regime = _safe_regime(str(card.get("regime", "")))
         rec = dict(card)
         rec["regime"] = regime
+        if card.get("source") is not None and str(card.get("source")).strip():
+            rec["source"] = str(card.get("source")).strip()
         if not rec.get("card_id"):
             ep = rec.get("episode_id") or "sel"
             dt = _date_to_int(rec.get("as_of_date")) or 0
@@ -338,18 +497,29 @@ class SelectionCardStore:
             existing = self._read_file(path)
             if any(c.get("card_id") == rec["card_id"] for c in existing):
                 return rec
+            # 压缩归档掉的 card_id 也不允许重新写回活跃文件。
+            archived = self._read_file(self._archive_path(regime))
+            if any(c.get("card_id") == rec["card_id"] for c in archived):
+                return rec
             existing.append(rec)
             self._write_file(path, existing)
+            self.maybe_compress(regime)
         return rec
 
     def load_cards(self, regime: str | None = None) -> list[dict]:
         with _lock:
             if regime is not None:
-                return self._read_file(self._path(regime))
+                path = self._path(regime)
+                if path.name.startswith("_"):
+                    return []
+                return self._read_file(path)
             if not self.cards_dir.exists():
                 return []
             out: list[dict] = []
             for p in sorted(self.cards_dir.glob("*.jsonl")):
+                # 下划线开头是压缩日志等辅助文件，绝不是选股卡。
+                if p.name.startswith("_"):
+                    continue
                 out.extend(self._read_file(p))
             return out
 
@@ -361,6 +531,8 @@ class SelectionCardStore:
         *,
         forbidden_codes: list[str] | None = None,
         forbidden_names: list[str] | None = None,
+        source_filter: str | None = None,
+        overlap_exclude_days: int = OVERLAP_EXCLUDE_DAYS,
     ) -> list[dict]:
         """严格无未来函数检索：仅返回 train 且 available_at < as_of_date 且 <= TRAIN_END 的卡。"""
         codes, names = self._merge_forbidden(forbidden_codes, forbidden_names)
@@ -368,6 +540,8 @@ class SelectionCardStore:
         train_end = _date_to_int(TRAIN_END)
         if cutoff is None:
             return []
+        source_filter = str(source_filter).lower() if source_filter else None
+        overlap_days = max(0, int(overlap_exclude_days or 0))
         raw = self.load_cards(regime)
         eligible = []
         for c in raw:
@@ -376,6 +550,19 @@ class SelectionCardStore:
             split = c.get("split")
             if split is not None and str(split) != "train":
                 continue
+            # Dummy / AI 来源隔离。
+            src = str(c.get("source") or "").strip().lower()
+            if source_filter == "ai" and src == "dummy":
+                continue
+            if source_filter == "dummy" and src not in ("dummy", ""):
+                continue
+            if overlap_days > 0:
+                as_of = _date_to_int(c.get("as_of_date"))
+                if as_of is not None:
+                    d1 = _date(as_of // 10000, (as_of // 100) % 100, as_of % 100)
+                    d2 = _date(cutoff // 10000, (cutoff // 100) % 100, cutoff % 100)
+                    if abs((d1 - d2).days) <= overlap_days:
+                        continue
             # P0-1: 绝不信任存储的 available_at，每次都按实际揭晓日期重算。
             avail = _maturity_date(c)
             if avail is None:
@@ -394,16 +581,117 @@ class SelectionCardStore:
                 continue
             eligible.append(c)
 
-        wins = sorted((c for c in eligible if _score_of(c) > 0), key=_score_of, reverse=True)
-        losses = sorted((c for c in eligible if _score_of(c) <= 0), key=_score_of)
+        # P1-B: 分开"超额百分比"与"net_R 兜底"两个量纲，绝不放进同一个数值 key。
+        excess_wins: list[dict] = []
+        excess_losses: list[dict] = []
+        fallback_wins: list[dict] = []
+        fallback_losses: list[dict] = []
+        neutral: list[dict] = []
+        for c in eligible:
+            score, has_excess, _label = _score_info(c)
+            if score is None:
+                neutral.append(c)
+            elif score > 0:
+                (excess_wins if has_excess else fallback_wins).append(c)
+            elif score < 0:
+                (excess_losses if has_excess else fallback_losses).append(c)
+            else:
+                neutral.append(c)
+        excess_wins.sort(key=lambda c: _score_info(c)[0], reverse=True)
+        excess_losses.sort(key=lambda c: _score_info(c)[0])
+        fallback_wins.sort(key=lambda c: _score_info(c)[0], reverse=True)
+        fallback_losses.sort(key=lambda c: _score_info(c)[0])
+        wins = excess_wins + fallback_wins
+        losses = excess_losses + fallback_losses
 
+        max_cards = max(0, int(max_cards))
         half = max(1, max_cards // 2)
         picked = wins[:half] + losses[:max_cards - half]
         if len(picked) < max_cards:
-            used = {c.get("card_id") for c in picked}
-            rest = [c for c in wins + losses if c.get("card_id") not in used]
+            used = {id(c) for c in picked}
+            rest = [c for c in wins + losses if id(c) not in used]
             picked.extend(rest[:max_cards - len(picked)])
+        if len(picked) < max_cards and neutral:
+            picked.extend(neutral[:max_cards - len(picked)])
         return picked[:max_cards]
+
+    def maybe_compress(
+        self,
+        regime: str,
+        *,
+        trigger: int = SELECTION_COMPRESS_TRIGGER,
+        keep: int = SELECTION_COMPRESS_KEEP,
+    ) -> dict:
+        """Compress an over-full side, archiving drops and logging the event.
+
+        Compression always runs per ``source`` bucket (``ai`` / ``dummy`` /
+        ``legacy``) independently, so Dummy selection cards never mix with or
+        evict AI selection cards.
+        """
+        safe = _safe_regime(regime)
+        trigger = max(1, int(trigger))
+        keep = max(0, int(keep))
+        path = self._path(safe)
+        with _lock:
+            cards = self._read_file(path)
+            base = {
+                "regime": safe,
+                "trigger": trigger,
+                "keep": keep,
+                "compressed": False,
+                "sides": {},
+                "kept": len(cards),
+                "dropped": 0,
+            }
+            if not cards:
+                return base
+            buckets: dict[str, list[dict]] = {}
+            for c in cards:
+                buckets.setdefault(_selection_source(c), []).append(c)
+            dropped_ids: set[int] = set()
+            archive_rows: list[dict] = []
+            logs: list[dict] = []
+            sides: dict[str, dict] = {}
+            changed = False
+            for bucket in sorted(buckets):
+                wins, losses, _neutral = _split_selection_cards(buckets[bucket])
+                for name, side_cards in (("正向", wins), ("负向", losses)):
+                    side_key = f"{bucket}:{name}"
+                    if len(side_cards) < trigger:
+                        sides[side_key] = {"before": len(side_cards),
+                                           "kept": len(side_cards)}
+                        continue
+                    kept, dropped, how = _fallback_keep_selection(side_cards, keep)
+                    for c in dropped:
+                        dropped_ids.add(id(c))
+                    archive_rows.extend(dropped)
+                    changed = True
+                    sides[side_key] = {"before": len(side_cards), "kept": len(kept),
+                                      "dropped": len(dropped), "how": how}
+                    logs.append({
+                        "regime": safe,
+                        "source": bucket,
+                        "side": name,
+                        "how": how,
+                        "trigger": trigger,
+                        "keep": keep,
+                        "kept": [c.get("card_id") for c in kept],
+                        "dropped": [c.get("card_id") for c in dropped],
+                    })
+            kept_cards = [c for c in cards if id(c) not in dropped_ids]
+            if archive_rows:
+                _append_jsonl(self._archive_path(safe), archive_rows)
+            if logs:
+                _append_jsonl(self.cards_dir / "_compress_log.jsonl", logs)
+            if changed:
+                self._write_file(path, kept_cards)
+            base.update({
+                "compressed": changed,
+                "sides": sides,
+                "kept": len(kept_cards),
+                "dropped": len(archive_rows),
+            })
+            return base
 
     def format_cards_text(
         self,
@@ -436,6 +724,8 @@ class SelectionCardStore:
         return "\n\n".join(lines)
 
     def stats(self) -> dict:
+        # ``load_cards`` already skips underscore-prefixed helper files such as
+        # ``_compress_log.jsonl`` so they are never counted as cards here.
         cards = self.load_cards()
         by_regime: dict[str, int] = {}
         wins = 0

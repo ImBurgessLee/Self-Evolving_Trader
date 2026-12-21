@@ -49,6 +49,16 @@ LIMIT_RATE_MAIN: float = 0.10
 CYCLES: list[str] = ["极速上涨", "极速下跌", "上涨通道", "下跌通道", "震荡区间"]
 SELECTION_REGIMES: list[str] = ["强势上涨", "震荡偏强", "震荡偏弱", "弱势下跌"]
 
+# Self-evolving trading-card loop
+CARDS_PER_SIDE: int = 5
+CARD_WIN_R: float = 0.0
+CARD_LOSS_R: float = 0.0
+COMPRESS_TRIGGER: int = 45
+COMPRESS_KEEP: int = 30
+SELECTION_COMPRESS_TRIGGER: int = 40
+SELECTION_COMPRESS_KEEP: int = 24
+OVERLAP_EXCLUDE_DAYS: int = 0
+
 _SH_MAIN_PREFIXES: tuple[str, ...] = ("600", "601", "603", "605")
 _SZ_MAIN_PREFIXES: tuple[str, ...] = ("000", "001", "002", "003")
 

@@ -5,6 +5,7 @@ import argparse
 import copy
 import csv
 import datetime as dt
+import inspect
 import json
 import math
 import os
@@ -33,7 +34,12 @@ from .calendar import daily_closed_before, format_relative_labels
 from .config import (
     BUY_COMMISSION_BPS,
     CACHE_DB,
+    CARD_LOSS_R,
+    CARD_WIN_R,
     CARDS_DIR,
+    CARDS_PER_SIDE,
+    COMPRESS_KEEP,
+    COMPRESS_TRIGGER,
     CONTEXT_BARS,
     CYCLES,
     EPISODES_CSV,
@@ -41,6 +47,7 @@ from .config import (
     HIGH_CONTEXT_BARS,
     MAIN_INDICES,
     MAX_BARS,
+    OVERLAP_EXCLUDE_DAYS,
     SELL_COMMISSION_BPS,
     SELL_STAMP_DUTY_BPS,
     SELECTION_CARDS_DIR,
@@ -59,6 +66,7 @@ from .selector import AISelector, DummySelector, build_candidate_pool
 _csv_lock = threading.Lock()
 _cards_lock = threading.RLock()
 _summary_lock = threading.Lock()
+_skip_lock = threading.Lock()
 # sim.config 是进程级全局状态：A 股回测临时覆盖期间必须串行化，避免并发局互相污染。
 _CFG_LOCK = threading.RLock()
 
@@ -177,7 +185,19 @@ def _trim_trace(trace: Any, *, max_sys: int = 4000, max_user: int = 12000, max_r
     out = {}
     for k, lim in (("phase", 64), ("system", max_sys), ("user", max_user), ("raw_output", max_raw), ("cards_text", 4000)):
         val = trace.get(k)
-        if isinstance(val, str):
+        if not isinstance(val, str):
+            continue
+        if len(val) <= lim:
+            out[k] = val
+            continue
+        if k in ("user", "cards_text"):
+            # P1-D: 用户提示词最后一段是最新 60m K 线，必须同时保留头尾，
+            # 否则截断后模型永远看不到当下行情。
+            sep = "\n... [中间截断] ...\n"
+            head = lim // 3
+            tail = max(0, lim - head - len(sep))
+            out[k] = val[:head] + sep + (val[-tail:] if tail > 0 else "")
+        else:
             out[k] = val[:lim]
     if isinstance(trace.get("attempts"), list):
         out["attempts"] = trace["attempts"][:5]
@@ -186,6 +206,28 @@ def _trim_trace(trace: Any, *, max_sys: int = 4000, max_user: int = 12000, max_r
 
 def _safe_cycle(cycle: str) -> str:
     return cycle if cycle in CYCLES else "震荡区间"
+
+
+def _install_plan_trace_capture(inner: Any, holder: dict) -> None:
+    """P1-D: keep the FIRST plan trace and collect later rezone traces separately."""
+    original = getattr(inner, "plan", None)
+    if not callable(original):
+        return
+
+    def _plan_with_trace(warmup, _orig=original, _inner=inner):
+        result = _orig(warmup)
+        trace = _trim_trace(getattr(_inner, "last_trace", None))
+        if trace is not None:
+            if holder.get("initial") is None:
+                holder["initial"] = trace
+            else:
+                holder.setdefault("rezones", []).append(trace)
+        return result
+
+    try:
+        inner.plan = _plan_with_trace
+    except Exception:
+        pass
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -214,20 +256,137 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     os.replace(tmp, path)
 
 
+def _append_jsonl(path: Path, rows: list[dict]) -> None:
+    """Append records without rewriting (archives / compression logs)."""
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _days_between(a: Any, b: Any) -> int | None:
+    """Absolute calendar-day distance between two strict YYYYMMDD dates."""
+    da, db = _to_date_int(a), _to_date_int(b)
+    if da is None or db is None:
+        return None
+    try:
+        d1 = dt.date(da // 10000, (da // 100) % 100, da % 100)
+        d2 = dt.date(db // 10000, (db // 100) % 100, db % 100)
+    except ValueError:
+        return None
+    return abs((d1 - d2).days)
+
+
+def _map_timestamp_to_trade_date(ts: Any, df_60m: pd.DataFrame | None) -> int | None:
+    """Map a Unix timestamp to the trade_date of the latest bar fully closed by it."""
+    if df_60m is None or df_60m.empty or "trade_date" not in df_60m.columns:
+        return None
+    if isinstance(ts, bool) or ts is None:
+        return None
+    try:
+        stamp = float(ts)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(stamp) or stamp <= 0:
+        return None
+    idx = None
+    if "close_time" in df_60m.columns:
+        close_times = pd.to_numeric(df_60m["close_time"], errors="coerce")
+        mask = close_times.notna() & (close_times <= stamp)
+        if bool(mask.any()):
+            idx = int(np.flatnonzero(mask.to_numpy())[-1])
+    if idx is None and "time" in df_60m.columns:
+        times = pd.to_numeric(df_60m["time"], errors="coerce")
+        mask = times.notna() & (times < stamp)
+        if bool(mask.any()):
+            idx = int(np.flatnonzero(mask.to_numpy())[-1])
+    if idx is None:
+        return None
+    return _to_date_int(df_60m["trade_date"].iloc[idx])
+
+
+def _episode_observed_end_trade_date(
+    ep_dict: dict,
+    df_60m: pd.DataFrame,
+    fallback_td: int,
+) -> int:
+    """P0-1: the true last trade date observed by the episode's reviews.
+
+    The indexed steps may stop early (e.g. an early ``cancel`` + ``rezone``), while
+    counterfactual / reaction reviews keep consuming bars afterwards.  Taking the
+    max over every observed source keeps the card from maturing too early.
+    """
+    fallback = _to_date_int(fallback_td)
+    dates: list[int] = [fallback] if fallback is not None else []
+    steps = ep_dict.get("steps") if isinstance(ep_dict, dict) else []
+    tds = None
+    if df_60m is not None and not df_60m.empty and "trade_date" in df_60m.columns:
+        tds = df_60m["trade_date"]
+    for s in steps or []:
+        if not isinstance(s, dict):
+            continue
+        bi = s.get("bar_index")
+        if tds is not None and isinstance(bi, (int, float)) and not isinstance(bi, bool):
+            try:
+                idx = int(bi)
+            except (TypeError, ValueError):
+                idx = -1
+            if 0 <= idx < len(tds):
+                d = _to_date_int(tds.iloc[idx])
+                if d is not None:
+                    dates.append(d)
+        extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
+        cf = extra.get("counterfactual") if isinstance(extra.get("counterfactual"), dict) else {}
+        if cf:
+            d = _to_date_int(cf.get("end_trade_date"))
+            if d is not None:
+                dates.append(d)
+            d = _map_timestamp_to_trade_date(cf.get("end_time"), df_60m)
+            if d is not None:
+                dates.append(d)
+        react = extra.get("reaction") if isinstance(extra.get("reaction"), dict) else {}
+        if react:
+            d = _to_date_int(react.get("through_trade_date"))
+            if d is not None:
+                dates.append(d)
+            d = _map_timestamp_to_trade_date(react.get("through"), df_60m)
+            if d is not None:
+                dates.append(d)
+    return max(dates) if dates else int(fallback_td or 0)
+
+
 def _trading_card_available_at(card: dict) -> int | None:
     """A 股交易卡的有效可得日：所有已揭晓日期的最大值（fail-closed）。
 
+    任何交易卡都必须携带真实日历日 ``meta.end_trade_date``：没有它就无法
+    证明这一局交易到哪一天结束，顶层的 ``available_at`` 也不能替代。
     任何非空日期字段不是真实日历日 -> 返回 None（该卡不可用于训练/提示词）。
     `after` 里出现「最大浮盈/最大浮亏」即含退场后 MFE/MAE 摘要，必须能证明
     标签截止日（meta.label_end_trade_date）存在且合法，否则无法证明没有偷看
     退场后的未来 K 线，fail-closed 丢弃。
+    含 counterfactual / reaction 的卡还必须携带对应的揭晓交易日，否则无法证明
+    这两个复盘没有使用未来 K 线，同样 fail-closed。
     """
     if not isinstance(card, dict):
         return None
     meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    # P0: 交易卡必须证明交易结束日；缺 meta.end_trade_date 或非法 -> fail-closed。
+    if _to_date_int(meta.get("end_trade_date")) is None:
+        return None
     after_text = str(card.get("after") or "")
     if "最大浮盈" in after_text or "最大浮亏" in after_text:
         if _to_date_int(meta.get("label_end_trade_date")) is None:
+            return None
+    # P0-1: counterfactual / reaction 用了退场后的 K 线，缺揭晓日 -> 不可证明。
+    if isinstance(card.get("counterfactual"), dict) and card.get("counterfactual"):
+        if _to_date_int(meta.get("counterfactual_end_trade_date")) is None:
+            return None
+    if isinstance(card.get("reaction"), dict) and card.get("reaction"):
+        if _to_date_int(meta.get("reaction_end_trade_date")) is None:
             return None
     dates: list[int] = []
     for val in (
@@ -235,6 +394,8 @@ def _trading_card_available_at(card: dict) -> int | None:
         meta.get("available_at"),
         meta.get("end_trade_date"),
         meta.get("label_end_trade_date"),
+        meta.get("counterfactual_end_trade_date"),
+        meta.get("reaction_end_trade_date"),
     ):
         d = _to_date_int(val)
         if d is None:
@@ -294,6 +455,132 @@ def _load_known_stock_identities(cache) -> tuple[list[str], list[str]]:
     with _KNOWN_IDENTITIES_LOCK:
         _KNOWN_IDENTITIES_CACHE[key] = result
     return result
+
+
+def _render_pre_state(pre: Any) -> str:
+    """Render a normalized pre-action state concisely (no dates / no raw prices)."""
+    if not isinstance(pre, dict) or not pre:
+        return ""
+    pos = pre.get("position") if isinstance(pre.get("position"), dict) else None
+    pend = pre.get("pending") if isinstance(pre.get("pending"), dict) else None
+    # Tolerate a bare position/pending dict (legacy/extractor variants).
+    if pos is None and pend is None and any(
+        k in pre for k in ("entry", "sl", "tp1", "tp2")
+    ):
+        if str(pre.get("kind") or "").strip():
+            pend = pre
+        else:
+            pos = pre
+
+    def _px(val: Any) -> str:
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return "?"
+        if not math.isfinite(f):
+            return "?"
+        return f"{f:.2f}"
+
+    def _side(side: Any) -> str:
+        return {"buy": "多", "sell": "空"}.get(str(side or "").lower(), str(side or ""))
+
+    def _pending_text(p: dict) -> str:
+        kind = str(p.get("kind") or "").strip()
+        side = str(p.get("side") or "").strip()
+        return (
+            f"有挂单: {kind} {side} 入场{_px(p.get('entry'))} "
+            f"止损{_px(p.get('sl'))} tp1={_px(p.get('tp1'))} tp2={_px(p.get('tp2'))}"
+        )
+
+    if pos is None and pend is None:
+        return "空仓无挂单"
+    if pos is None:
+        return "空仓" + _pending_text(pend)
+    text = (
+        f"持{_side(pos.get('side'))}单: 入场{_px(pos.get('entry'))} "
+        f"止损{_px(pos.get('sl'))} tp1={_px(pos.get('tp1'))} tp2={_px(pos.get('tp2'))}"
+    )
+    flags: list[str] = []
+    if pos.get("half_closed"):
+        flags.append("TP1已平半仓")
+    t1 = pre.get("t1_locked")
+    if t1 is True:
+        flags.append("T+1锁仓中")
+    elif t1 is False:
+        flags.append("T+1已解锁")
+    if flags:
+        text += " (" + ", ".join(flags) + ")"
+    if pend is not None:
+        text += " 另有挂单: " + _pending_text(pend).split(": ", 1)[-1]
+    return text
+
+
+def _strip_mfe_suffix(text: Any) -> str:
+    """Drop the episode-level ``（成交后最大浮盈…）`` suffix from an after-text."""
+    s = str(text or "")
+    marker = "（成交后最大浮盈"
+    idx = s.rfind(marker)
+    if idx >= 0 and s.rstrip().endswith("）"):
+        return s[:idx].rstrip()
+    return s
+
+
+def _norm_pre_state_for_card(
+    pre_state: Any,
+    anonymizer: EpisodeAnonymizer,
+    extra: dict | None = None,
+) -> dict:
+    """Anonymize the pre-decision state, never keeping raw dates or absolute prices."""
+    src = pre_state if isinstance(pre_state, dict) else {}
+    extra = extra if isinstance(extra, dict) else {}
+    pos_raw = src.get("position") if isinstance(src.get("position"), dict) else None
+    pend_raw = src.get("pending") if isinstance(src.get("pending"), dict) else None
+    if pos_raw is None and pend_raw is None and any(
+        k in src for k in ("entry", "sl", "tp1", "tp2")
+    ):
+        if str(src.get("kind") or "").strip():
+            pend_raw = src
+        else:
+            pos_raw = src
+
+    def _norm_leg(raw: Any, *, is_position: bool) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        out = {
+            "side": str(raw.get("side") or ""),
+            "entry": _scale_optional_price(anonymizer, raw.get("entry")) or 0.0,
+            "sl": _scale_optional_price(anonymizer, raw.get("sl")) or 0.0,
+            "tp1": _scale_optional_price(anonymizer, raw.get("tp1")) or 0.0,
+            "tp2": _scale_optional_price(anonymizer, raw.get("tp2")) or 0.0,
+            "half_closed": bool(raw.get("half_closed")),
+        }
+        if not is_position:
+            out["kind"] = str(raw.get("kind") or "")
+        return out
+
+    def _pick_bool(*vals: Any) -> bool | None:
+        for v in vals:
+            if isinstance(v, bool):
+                return v
+        return None
+
+    pos = _norm_leg(pos_raw, is_position=True)
+    pend = _norm_leg(pend_raw, is_position=False)
+    out = {
+        "position": pos,
+        "pending": pend,
+        "half_closed": bool(pos and pos.get("half_closed")),
+        "t1_locked": _pick_bool(src.get("t1_locked"), extra.get("t1_locked")),
+        "limit_down_locked": _pick_bool(
+            src.get("limit_down_locked"), extra.get("limit_down_locked")
+        ),
+    }
+    # Flat mirrors for the primary leg keep side/kind inspectable without
+    # forcing callers to know whether the state came from a position or an order.
+    primary = pos if pos is not None else pend
+    out["side"] = str(primary.get("side") or "") if primary is not None else ""
+    out["kind"] = str(pend.get("kind") or "") if pend is not None else ""
+    return out
 
 
 def _render_single_trading_card(card: dict, index: int = 1) -> str:
@@ -357,13 +644,22 @@ def _render_single_trading_card(card: dict, index: int = 1) -> str:
             hdr = "开,高,低,收,ema20,量,净量,cvd" if cols >= 8 else raw_h
             parts.append(f"{name} 最近{len(rows)}根({hdr}): {raw_bars}")
 
+    pre_state_text = _render_pre_state(c.get("pre_state"))
+    if pre_state_text:
+        parts.append(f"动作前状态: {pre_state_text}")
     parts.append(f"当时的想法: {c.get('reason', '')}")
     parts.append(
         f"当时决策: {d.get('action')} {d.get('side', '')} 入场{d.get('entry')} 止损{d.get('sl')} "
         f"tp1={d.get('tp1')} tp2={d.get('tp2')}"
     )
-    if c.get("after") and d.get("action") in ("place_stop", "place_limit"):
+    action = d.get("action")
+    if c.get("after") and action in ("place_stop", "place_limit"):
         parts.append(f"之后发生: {c['after']}")
+    elif c.get("after") and action in ("modify", "cancel"):
+        # P1-A: modify/cancel 也要展示后续事件序列，但不重复整局 MFE/MAE 摘要。
+        tail = _strip_mfe_suffix(c["after"])
+        if tail:
+            parts.append(f"之后发生: {tail}")
     total = f"{res['R']}R" if res.get("R") is not None else "无成交收益"
     parts.append(f"整局结果（不代表每步贡献）: {res.get('outcome', '')} {total}")
     return "\n".join(parts)
@@ -375,6 +671,9 @@ def _save_ashare_trading_cards(
     *,
     forbidden_codes: list[str] | None = None,
     forbidden_names: list[str] | None = None,
+    allow_ai_compress: bool = False,
+    as_of_date: int | None = None,
+    source_filter: str | None = None,
 ) -> int:
     if not cards:
         return 0
@@ -405,6 +704,9 @@ def _save_ashare_trading_cards(
             path = cards_dir / f"{cyc}.jsonl"
             existing = _load_jsonl(path)
             seen = {r.get("card_id") for r in existing}
+            # 已归档（被压缩掉）的 card_id 绝不允许再次写回活跃文件。
+            archived = _load_jsonl(cards_dir / "compressed_out" / f"{cyc}.jsonl")
+            seen.update(r.get("card_id") for r in archived)
             added = []
             for c in cs:
                 if c.get("card_id") not in seen:
@@ -413,6 +715,15 @@ def _save_ashare_trading_cards(
             if added:
                 _write_jsonl(path, existing + added)
                 saved += len(added)
+                maybe_compress_ashare_cards(
+                    cyc,
+                    cards_dir,
+                    allow_ai=allow_ai_compress,
+                    as_of_date=as_of_date,
+                    source_filter=source_filter,
+                    forbidden_codes=forbidden_codes,
+                    forbidden_names=forbidden_names,
+                )
     return saved
 
 
@@ -596,30 +907,555 @@ def _ashare_credit_label(card: dict) -> str:
     return f"动作{'改善' if credit > 0 else '恶化' if credit < 0 else '中性'} ΔR={credit:+g}"
 
 
-def _ashare_card_score(card: dict) -> float:
+def _ashare_selection_score(card: dict) -> float | None:
+    """P0-4: 动作贡献优先；未归因的整局结果绝不参与动作排序。
+
+    - 有 counterfactual/credit_R -> 直接用动作贡献。
+    - fmt >= 3（新版动作卡）但贡献未知 -> None（中性，绝不进 wins/losses）。
+    - 旧卡（fmt < 3）-> 退回整局 R 兜底，提示词里明确标注"动作贡献未知"。
+    """
+    if not isinstance(card, dict):
+        return None
     credit = _card_action_credit(card)
     if credit is not None:
         return credit
-    return _card_result_R(card) or 0.0
+    try:
+        fmt = int(card.get("fmt", 2) or 2)
+    except (TypeError, ValueError):
+        fmt = 2
+    if fmt >= 3:
+        return None
+    return _card_result_R(card)
+
+
+def _split_ashare_cards_by_score(cards: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Split cards into wins / losses / neutral using the action-credit score."""
+    wins: list[dict] = []
+    losses: list[dict] = []
+    neutral: list[dict] = []
+    for c in cards or []:
+        if not isinstance(c, dict):
+            continue
+        score = _ashare_selection_score(c)
+        if score is not None and score > CARD_WIN_R:
+            wins.append(c)
+        elif score is not None and score < CARD_LOSS_R:
+            losses.append(c)
+        else:
+            neutral.append(c)
+    return wins, losses, neutral
+
+
+def _sector_rank_bucket(rank: Any, total: Any) -> str:
+    """Bucket a 1-based sector rank into top/mid/bottom (unit-free)."""
+    try:
+        r = int(rank)
+        n = int(total)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0 or r <= 0 or r > n:
+        return ""
+    if r <= n / 3.0:
+        return "top"
+    if r > (2.0 * n) / 3.0:
+        return "bottom"
+    return "mid"
+
+
+_ASHARE_CONTEXT_SCALES: dict[str, float] = {
+    "dist_ema20_atr": 2.0,
+    "zone_pos": 1.0,
+    "vol_ratio": 1.5,
+}
+
+
+def _session_slot_from_label(rel_label: Any) -> str:
+    text = str(rel_label or "")
+    m = re.search(r"(?<!\d)(10:30|11:30|14:00|15:00)(?!\d)", text)
+    return m.group(1) if m else ""
+
+
+def extract_ashare_card_context(
+    df_60m_win: pd.DataFrame | None,
+    df_1d_win: pd.DataFrame | None,
+    *,
+    zone: dict | None = None,
+    sector_ctx: dict | None = None,
+    pre_state: dict | None = None,
+    rel_label: str = "",
+) -> dict:
+    """P1-A: strictly causal, unit-free, zero dates/codes/absolute prices."""
+    sector_ctx = sector_ctx if isinstance(sector_ctx, dict) else {}
+    ctx: dict[str, Any] = {}
+
+    regime = str(sector_ctx.get("market_regime") or "").strip()
+    if regime:
+        ctx["market_regime"] = regime
+    bucket = _sector_rank_bucket(sector_ctx.get("sector_rank"), sector_ctx.get("sector_total"))
+    if bucket:
+        ctx["sector_rank_bucket"] = bucket
+
+    # Daily trend only from the already-closed 1d window.
+    if isinstance(df_1d_win, pd.DataFrame) and not df_1d_win.empty:
+        try:
+            row = df_1d_win.iloc[-1]
+            close_d = float(row["close"])
+            ema_d = None
+            if "ema20" in df_1d_win.columns and pd.notna(row["ema20"]):
+                ema_d = float(row["ema20"])
+            if ema_d is not None and ema_d > 0 and math.isfinite(close_d):
+                dev = (close_d - ema_d) / ema_d
+                ctx["daily_trend"] = "up" if dev > 0.005 else "down" if dev < -0.005 else "flat"
+        except (TypeError, ValueError, KeyError, IndexError):
+            pass
+
+    close_60 = None
+    atr_60 = None
+    zone_pos = None
+    if isinstance(df_60m_win, pd.DataFrame) and not df_60m_win.empty:
+        try:
+            last = df_60m_win.iloc[-1]
+            close_60 = float(last["close"])
+        except (TypeError, ValueError, KeyError, IndexError):
+            close_60 = None
+        if "atr" in df_60m_win.columns and pd.notna(df_60m_win["atr"].iloc[-1]):
+            try:
+                atr_60 = float(df_60m_win["atr"].iloc[-1])
+            except (TypeError, ValueError):
+                atr_60 = None
+        ema_60 = None
+        if "ema20" in df_60m_win.columns and pd.notna(df_60m_win["ema20"].iloc[-1]):
+            try:
+                ema_60 = float(df_60m_win["ema20"].iloc[-1])
+            except (TypeError, ValueError):
+                ema_60 = None
+        if close_60 is not None and ema_60 is not None and atr_60 and atr_60 > 0:
+            ctx["dist_ema20_atr"] = round((close_60 - ema_60) / atr_60, 3)
+        if isinstance(zone, dict) and close_60 is not None:
+            try:
+                up = float(zone.get("upper"))
+                lo = float(zone.get("lower"))
+            except (TypeError, ValueError):
+                up = lo = None
+            if up is not None and lo is not None and up > lo:
+                raw_pos = (close_60 - lo) / (up - lo)
+                zone_pos = round(min(2.5, max(-1.5, raw_pos)), 3)
+                ctx["zone_pos"] = zone_pos
+        if "volume" in df_60m_win.columns:
+            vols = pd.to_numeric(df_60m_win["volume"], errors="coerce").tail(20).dropna()
+            if len(vols) > 0:
+                mean_vol = float(vols.mean())
+                cur_vol = float(vols.iloc[-1])
+                if mean_vol > 0 and math.isfinite(cur_vol):
+                    ctx["vol_ratio"] = round(cur_vol / mean_vol, 3)
+
+    pre = pre_state if isinstance(pre_state, dict) else {}
+    pos = pre.get("position") if isinstance(pre.get("position"), dict) else None
+    pend = pre.get("pending") if isinstance(pre.get("pending"), dict) else None
+    if pos is None and pend is None and any(
+        k in pre for k in ("entry", "sl", "tp1", "tp2")
+    ):
+        if str(pre.get("kind") or "").strip():
+            pend = pre
+        else:
+            pos = pre
+    ctx["has_position"] = pos is not None
+    ctx["half_closed"] = bool(pre.get("half_closed") or (pos and pos.get("half_closed")))
+    t1 = pre.get("t1_locked")
+    ctx["t1_locked"] = bool(t1) if isinstance(t1, bool) else False
+    ctx["has_pending"] = pend is not None
+    slot = _session_slot_from_label(rel_label)
+    if slot:
+        ctx["session_slot"] = slot
+    return ctx
+
+
+def ashare_context_similarity(query: dict | None, candidate: dict | None) -> float:
+    """Group-averaged similarity in [0, 1]; empty context never matches."""
+    if not isinstance(query, dict) or not isinstance(candidate, dict):
+        return 0.0
+    if not query or not candidate:
+        return 0.0
+    groups: dict[str, list[float]] = {"numeric": [], "categorical": []}
+    for key, target in query.items():
+        if target is None:
+            continue
+        other = candidate.get(key)
+        if isinstance(target, bool) or isinstance(other, bool):
+            groups["categorical"].append(1.0 if target == other else 0.0)
+        elif isinstance(target, (int, float)) and isinstance(other, (int, float)):
+            scale = _ASHARE_CONTEXT_SCALES.get(key, 1.0)
+            groups["numeric"].append(
+                max(0.0, 1.0 - abs(float(target) - float(other)) / scale)
+            )
+        else:
+            groups["categorical"].append(1.0 if target == other else 0.0)
+    parts = [sum(v) / len(v) for v in groups.values() if v]
+    if not parts:
+        return 0.0
+    return sum(parts) / len(parts)
 
 
 def _indent_text(text: str) -> str:
     return "\n".join("  " + x for x in str(text).splitlines())
 
 
+def _fallback_keep_ashare(
+    side_cards: list[dict],
+    keep_n: int,
+) -> tuple[list[dict], list[dict], str]:
+    """Deterministic diversity fallback: attributed > action diversity > |score|."""
+    keep_n = max(0, int(keep_n))
+    if len(side_cards) <= keep_n:
+        return list(side_cards), [], "fallback(全留)"
+
+    def _attr(c: dict) -> bool:
+        return _card_action_credit(c) is not None
+
+    def _abs_score(c: dict) -> float:
+        score = _ashare_selection_score(c)
+        return abs(float(score)) if score is not None else 0.0
+
+    ordered = sorted(side_cards, key=lambda c: (_attr(c), _abs_score(c)), reverse=True)
+    kept: list[dict] = []
+    seen: set[Any] = set()
+
+    def _take(c: dict) -> None:
+        cid = c.get("card_id")
+        if cid in seen:
+            return
+        seen.add(cid)
+        kept.append(c)
+
+    # 1) 每个动作类型至少保留一个代表（attributed 优先、|score| 更强优先）。
+    for action in ("place_stop", "place_limit", "modify", "cancel"):
+        if len(kept) >= keep_n:
+            break
+        for c in ordered:
+            if (c.get("decision") or {}).get("action") == action:
+                _take(c)
+                break
+    # 2) 其余名额在剩余卡里按 |score| 排序后均匀取，避免只留同一撮时间段。
+    if len(kept) < keep_n:
+        rest = [c for c in ordered if c.get("card_id") not in seen]
+        need = keep_n - len(kept)
+        if need >= len(rest):
+            for c in rest:
+                _take(c)
+        elif need > 0:
+            if need == 1:
+                idxs = [0]
+            else:
+                idxs = [round(i * (len(rest) - 1) / (need - 1)) for i in range(need)]
+            for i in idxs:
+                _take(rest[i])
+    # 3) 兜底填满。
+    for c in ordered:
+        if len(kept) >= keep_n:
+            break
+        _take(c)
+    kept = kept[:keep_n]
+    kept_ids = {c.get("card_id") for c in kept}
+    dropped = [c for c in side_cards if c.get("card_id") not in kept_ids]
+    return kept, dropped, "fallback(多样性|score)"
+
+
+def _card_source(card: dict) -> str:
+    """Normalized card source: ``"ai"`` / ``"dummy"`` / ``""`` (legacy/unknown)."""
+    if not isinstance(card, dict):
+        return ""
+    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    return str(card.get("source") or meta.get("source") or "").strip().lower()
+
+
+def _ashare_card_available_for_compression(
+    card: dict,
+    as_of_date: int | None = None,
+) -> bool:
+    """True only if the card is a matured, causally-provably-available train card.
+
+    Requires a valid ``_trading_card_available_at`` <= ``TRAIN_END`` and, when
+    ``as_of_date`` is given, strictly before it (not yet matured cards must never
+    enter compression nor be sent to the model).
+    """
+    if not isinstance(card, dict):
+        return False
+    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    split = card.get("split") if card.get("split") is not None else meta.get("split")
+    if split is not None and str(split) != "train":
+        return False
+    avail = _trading_card_available_at(card)
+    if avail is None or avail > int(TRAIN_END):
+        return False
+    if as_of_date is not None and avail >= int(as_of_date):
+        return False
+    return True
+
+
+def _ashare_card_compress_eligible(
+    card: dict,
+    *,
+    as_of_date: int | None = None,
+    source_filter: str | None = None,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+) -> bool:
+    """Eligibility gate for the compression / AI-keeping pool."""
+    if not _ashare_card_available_for_compression(card, as_of_date):
+        return False
+    src = _card_source(card)
+    if source_filter == "ai" and src == "dummy":
+        return False
+    if source_filter == "dummy" and src != "dummy":
+        return False
+    if audit_card_payload(
+        card,
+        _render_single_trading_card(card, 1),
+        forbidden_codes=forbidden_codes,
+        forbidden_names=forbidden_names,
+    ):
+        return False
+    return True
+
+
+def _ask_ai_keep_ashare(
+    side_cards: list[dict],
+    keep_n: int,
+    side_name: str,
+    *,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+    as_of_date: int | None = None,
+) -> list[str] | None:
+    """Ask the model to keep representative cards; leaks/errors => None (fallback)."""
+    try:
+        from sim import llm
+    except Exception:
+        return None
+    lines: list[str] = []
+    for n, c in enumerate(side_cards, 1):
+        # Double-check every card right before the outbound call: an unavailable
+        # (not matured / past TRAIN_END / not yet known as of as_of_date) or Dummy
+        # card aborts the whole AI call so the deterministic fallback runs instead.
+        if not _ashare_card_available_for_compression(c, as_of_date):
+            return None
+        if _card_source(c) == "dummy":
+            return None
+        rendered = _render_single_trading_card(c, n)
+        if audit_card_payload(
+            c,
+            rendered,
+            forbidden_codes=forbidden_codes,
+            forbidden_names=forbidden_names,
+        ):
+            return None
+        lines.append(rendered[:1400])
+    system = (
+        f"下面是同一市场周期的 {len(side_cards)} 个{side_name}交易例子(编号 1 到 "
+        f"{len(side_cards)})。请选出 {keep_n} 个最有代表性、互相最不雷同的保留："
+        "优先保留入场方式不同、理由不同、结果大小不同的；扔掉几乎重复的。\n"
+        f'只输出 JSON: {{"keep": [选{keep_n}个编号数字], "reason": "为什么"}}'
+    )
+    try:
+        txt, _ = llm.chat(system, "\n\n".join(lines), max_tokens=2048, temperature=0.3)
+        data = llm.extract_json(txt)
+        nums = data.get("keep", []) if isinstance(data, dict) else []
+    except Exception:
+        return None
+    ids: list[Any] = []
+    for x in nums:
+        try:
+            idx = int(x) - 1
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(side_cards):
+            cid = side_cards[idx].get("card_id")
+            if cid not in ids:
+                ids.append(cid)
+    return ids or None
+
+
+def _keep_ashare_side(
+    side_cards: list[dict],
+    keep_n: int,
+    side_name: str,
+    *,
+    allow_ai: bool = False,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+    as_of_date: int | None = None,
+) -> tuple[list[dict], list[dict], str]:
+    keep_ids = None
+    if allow_ai:
+        keep_ids = _ask_ai_keep_ashare(
+            side_cards, keep_n, side_name,
+            forbidden_codes=forbidden_codes,
+            forbidden_names=forbidden_names,
+            as_of_date=as_of_date,
+        )
+    if keep_ids is None:
+        return _fallback_keep_ashare(side_cards, keep_n)
+    kept = [c for c in side_cards if c.get("card_id") in keep_ids]
+    if len(kept) < keep_n:
+        rest = [c for c in side_cards if c.get("card_id") not in keep_ids]
+        rest.sort(
+            key=lambda c: abs(float(_ashare_selection_score(c) or 0.0)),
+            reverse=True,
+        )
+        kept += rest[: keep_n - len(kept)]
+        how = "ai+补齐"
+    elif len(kept) > keep_n:
+        kept = kept[:keep_n]
+        how = "ai+截断"
+    else:
+        how = "ai"
+    kept_ids_set = {c.get("card_id") for c in kept}
+    dropped = [c for c in side_cards if c.get("card_id") not in kept_ids_set]
+    return kept, dropped, how
+
+
+def maybe_compress_ashare_cards(
+    cycle: str,
+    cards_dir: Path,
+    *,
+    trigger: int = COMPRESS_TRIGGER,
+    keep: int = COMPRESS_KEEP,
+    allow_ai: bool = False,
+    as_of_date: int | None = None,
+    source_filter: str | None = None,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+) -> dict:
+    """P0-4: compress a side to ``keep`` when it reaches ``trigger``, archiving drops.
+
+    Cards are first partitioned into an ``eligible_pool`` (matured train cards that
+    are provably available before ``as_of_date``, match ``source_filter`` and pass
+    the content audit) and an ``untouched_pool``. Only eligible cards may be
+    compressed, archived or sent to the model -- everything else stays untouched,
+    so a not-yet-matured card or a Dummy card can never evict a matured AI card.
+    """
+    cards_dir = Path(cards_dir)
+    safe = _safe_cycle(cycle)
+    path = cards_dir / f"{safe}.jsonl"
+    trigger = max(1, int(trigger))
+    keep = max(0, int(keep))
+    as_of = int(as_of_date) if as_of_date is not None else None
+    source_filter = str(source_filter).strip().lower() if source_filter else None
+    # AI compression must never receive Dummy cards: an explicit allow_ai run
+    # without a source filter behaves exactly like source_filter="ai".
+    effective_filter = "ai" if (source_filter is None and allow_ai) else source_filter
+    with _cards_lock:
+        cards = _load_jsonl(path)
+        base = {
+            "cycle": safe,
+            "trigger": trigger,
+            "keep": keep,
+            "compressed": False,
+            "sides": {},
+            "kept": len(cards),
+            "untouched": 0,
+            "dropped": 0,
+        }
+        if not cards:
+            return base
+        # 1) Partition: only eligible cards may enter compression / AI keeping.
+        eligible: list[dict] = []
+        untouched: list[dict] = []
+        for c in cards:
+            if _ashare_card_compress_eligible(
+                c,
+                as_of_date=as_of,
+                source_filter=effective_filter,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=forbidden_names,
+            ):
+                eligible.append(c)
+            else:
+                untouched.append(c)
+        base["untouched"] = len(untouched)
+        if not eligible:
+            return base
+        # 2) Fallback compression never mixes sources: partition per source bucket
+        #    so Dummy cards can never evict AI cards (and vice versa).
+        buckets: dict[str | None, list[dict]] = {}
+        if source_filter is None and not allow_ai:
+            for c in eligible:
+                buckets.setdefault(_card_source(c) or "legacy", []).append(c)
+        else:
+            buckets[None] = eligible
+        dropped_ids: set[int] = set()
+        archive_rows: list[dict] = []
+        logs: list[dict] = []
+        sides: dict[str, dict] = {}
+        changed = False
+        for bucket in sorted(buckets, key=lambda b: b or ""):
+            bucket_cards = buckets[bucket]
+            wins, losses, _neutral = _split_ashare_cards_by_score(bucket_cards)
+            prefix = f"{bucket}:" if bucket else ""
+            for name, side_cards in (("正向", wins), ("负向", losses)):
+                side_key = f"{prefix}{name}"
+                if len(side_cards) < trigger:
+                    sides[side_key] = {"before": len(side_cards), "kept": len(side_cards)}
+                    continue
+                kept, dropped, how = _keep_ashare_side(
+                    side_cards, keep, name, allow_ai=allow_ai,
+                    forbidden_codes=forbidden_codes,
+                    forbidden_names=forbidden_names,
+                    as_of_date=as_of,
+                )
+                for c in dropped:
+                    dropped_ids.add(id(c))
+                archive_rows.extend(dropped)
+                changed = True
+                sides[side_key] = {"before": len(side_cards), "kept": len(kept),
+                                   "dropped": len(dropped), "how": how}
+                logs.append({
+                    "cycle": safe,
+                    "source": bucket or "",
+                    "side": name,
+                    "how": how,
+                    "trigger": trigger,
+                    "keep": keep,
+                    "kept": [c.get("card_id") for c in kept],
+                    "dropped": [c.get("card_id") for c in dropped],
+                })
+        kept_cards = [c for c in cards if id(c) not in dropped_ids]
+        if archive_rows:
+            _append_jsonl(cards_dir / "compressed_out" / f"{safe}.jsonl", archive_rows)
+        if logs:
+            _append_jsonl(cards_dir / "_compress_log.jsonl", logs)
+        if changed:
+            _write_jsonl(path, kept_cards)
+        base.update({
+            "compressed": changed,
+            "sides": sides,
+            "kept": len(kept_cards),
+            "dropped": len(archive_rows),
+        })
+        return base
+
+
 def _pick_ashare_trading_cards_text(
     cycle: str,
     as_of_date: int,
     cards_dir: Path,
-    max_per_side: int = 5,
+    max_per_side: int = CARDS_PER_SIDE,
+    source_filter: str | None = None,
+    overlap_exclude_days: int = OVERLAP_EXCLUDE_DAYS,
+    market_context: dict | None = None,
     *,
     forbidden_codes: list[str] | None = None,
     forbidden_names: list[str] | None = None,
 ) -> str:
     """严格无未来函数检索归一化 A 股交易经验卡，渲染完整双周期结构。"""
+    cutoff = _to_date_int(as_of_date)
+    if cutoff is None:
+        return ""
+    cards_dir = Path(cards_dir)
     path = cards_dir / f"{_safe_cycle(cycle)}.jsonl"
     raw = _load_jsonl(path)
-    eligible = []
+    source_filter = str(source_filter).lower() if source_filter else None
+    eligible: list[dict] = []
     for c in raw:
         if not isinstance(c, dict):
             continue
@@ -629,11 +1465,21 @@ def _pick_ashare_trading_cards_text(
         split = c.get("split") if c.get("split") is not None else meta.get("split")
         if split is not None and str(split) != "train":
             continue
+        # Dummy / AI 来源隔离：AI 提示词绝不复用 dummy 卡；dummy 只吃 dummy/未标记卡。
+        src = str(c.get("source") or meta.get("source") or "").strip().lower()
+        if source_filter == "ai" and src == "dummy":
+            continue
+        if source_filter == "dummy" and src not in ("dummy", ""):
+            continue
+        if int(overlap_exclude_days or 0) > 0:
+            dist = _days_between(meta.get("as_of_date"), cutoff)
+            if dist is not None and dist <= int(overlap_exclude_days):
+                continue
         # 有效可得日 = 所有已出现日期的最大值（available_at / end_trade_date / label_end）。
         avail = _trading_card_available_at(c)
         if avail is None:
             continue
-        if avail >= int(as_of_date):
+        if avail >= cutoff:
             continue
         if avail > int(TRAIN_END):
             continue
@@ -649,16 +1495,65 @@ def _pick_ashare_trading_cards_text(
     if not eligible:
         return ""
 
-    wins = sorted((c for c in eligible if _ashare_card_score(c) > 0),
-                  key=_ashare_card_score, reverse=True)[:max_per_side]
-    losses = sorted((c for c in eligible if _ashare_card_score(c) <= 0),
-                    key=_ashare_card_score)[:max_per_side]
+    wins, losses, _neutral = _split_ashare_cards_by_score(eligible)
+
+    def _rank_key(c: dict) -> tuple[int, float, float]:
+        attributed = 1 if _card_action_credit(c) is not None else 0
+        sim = (
+            ashare_context_similarity(market_context, c.get("ashare_context"))
+            if market_context
+            else 0.0
+        )
+        score = _ashare_selection_score(c)
+        return (attributed, sim, abs(float(score)) if score is not None else 0.0)
+
+    limit = max(0, int(max_per_side))
+    wins = sorted(wins, key=_rank_key, reverse=True)[:limit]
+    losses = sorted(losses, key=_rank_key, reverse=True)[:limit]
     picked = wins + losses
 
     blocks: list[str] = []
     for i, c in enumerate(picked, 1):
         blocks.append(_render_single_trading_card(c, i))
     return "\n\n".join(blocks)
+
+
+def _review_end_trade_date(
+    extra: dict,
+    key: str,
+    end_trade_date: int,
+    df_60m: pd.DataFrame | None,
+) -> int | None:
+    """P0-1: when did this review (counterfactual/reaction) stop observing bars?"""
+    if not isinstance(extra, dict):
+        return None
+    block = extra.get(key)
+    if not isinstance(block, dict) or not block:
+        return None
+    if key == "counterfactual":
+        d = _to_date_int(block.get("end_trade_date"))
+        if d is not None:
+            return d
+        d = _map_timestamp_to_trade_date(block.get("end_time"), df_60m)
+        if d is not None:
+            return d
+        # 反事实通常与 reaction 共用同一段观察窗口。
+        react = extra.get("reaction") if isinstance(extra.get("reaction"), dict) else {}
+        if react:
+            d = _to_date_int(react.get("through_trade_date"))
+            if d is not None:
+                return d
+            d = _map_timestamp_to_trade_date(react.get("through"), df_60m)
+            if d is not None:
+                return d
+    else:
+        d = _to_date_int(block.get("through_trade_date"))
+        if d is not None:
+            return d
+        d = _map_timestamp_to_trade_date(block.get("through"), df_60m)
+        if d is not None:
+            return d
+    return _to_date_int(end_trade_date)
 
 
 def _extract_ashare_trading_cards(
@@ -671,6 +1566,8 @@ def _extract_ashare_trading_cards(
     end_trade_date: int,
     trading_dates: list[int] | None = None,
     split: str = "train",
+    source: str = "dummy",
+    sector_ctx: dict | None = None,
     forbidden_codes: list[str] | None = None,
     forbidden_names: list[str] | None = None,
 ) -> list[dict]:
@@ -722,7 +1619,16 @@ def _extract_ashare_trading_cards(
     ep_for_after = dict(ep_dict)
     ep_for_after["labels"] = card_labels
     label_end_td = _to_date_int(card_labels.get("end_trade_date"))
-    card_avail = max(int(end_trade_date), label_end_td or int(end_trade_date))
+
+    def _previous_state(idx: int) -> dict:
+        """Pre-action state fallback: latest earlier snapshot's position/pending."""
+        for k in range(idx - 1, -1, -1):
+            prev = steps[k]
+            if not isinstance(prev, dict):
+                continue
+            if "position" in prev or "pending" in prev:
+                return {"position": prev.get("position"), "pending": prev.get("pending")}
+        return {}
 
     cards = []
     for idx, s in actionable:
@@ -731,9 +1637,29 @@ def _extract_ashare_trading_cards(
             continue
         dec = s["decision"]
         extra = s.get("extra") or {}
+        credit = SCards.action_credit(extra)
+        # P0-4: 完全未归因（动作贡献未知 + 整局无收益）的步骤没有可学的信息。
+        if credit is None and result["R"] is None:
+            continue
+        cf_end_td = _review_end_trade_date(extra, "counterfactual", end_trade_date, df_60m)
+        react_end_td = _review_end_trade_date(extra, "reaction", end_trade_date, df_60m)
+        avail_dates = [int(end_trade_date)]
+        if label_end_td is not None:
+            avail_dates.append(int(label_end_td))
+        if cf_end_td is not None:
+            avail_dates.append(int(cf_end_td))
+        if react_end_td is not None:
+            avail_dates.append(int(react_end_td))
+        card_avail = max(avail_dates)
+
         win = df_norm.iloc[max(0, j - hist_n + 1):j + 1]
         ref_close_ts = int(df_norm["close_time"].iloc[j]) if "close_time" in df_norm.columns else int(df_norm["time"].iloc[j]) + 3600
         d1_win = daily_closed_before(d1_norm, ref_close_ts, HIGH_CONTEXT_BARS) if not d1_norm.empty and "close_time" in d1_norm.columns else pd.DataFrame()
+
+        raw_pre = extra.get("pre_state")
+        if not (isinstance(raw_pre, dict) and raw_pre):
+            raw_pre = _previous_state(idx)
+        norm_pre_state = _norm_pre_state_for_card(raw_pre, anonymizer, extra)
 
         scaled_dec = _norm_decision_for_card(dec, anonymizer)
         zone_raw = extra.get("zone") or {}
@@ -751,14 +1677,31 @@ def _extract_ashare_trading_cards(
             except (TypeError, ValueError):
                 atr_norm = 0.0
 
+        rel_label = ""
+        if "rel_label" in df_norm.columns:
+            try:
+                rel_label = str(df_norm["rel_label"].iloc[j] or "")
+            except (KeyError, IndexError):
+                rel_label = ""
+        card_context = extract_ashare_card_context(
+            win, d1_win,
+            zone=zone,
+            sector_ctx=sector_ctx,
+            pre_state=raw_pre,
+            rel_label=rel_label,
+        )
+
         step_cycle = _safe_cycle(str(dec.get("cycle") or ep_dict.get("cycle") or "震荡区间"))
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
             "fmt": 4,
-            "credit_R": SCards.action_credit(extra),
+            "credit_R": credit,
             "counterfactual": _norm_counterfactual_for_card(extra.get("counterfactual"), anonymizer),
             "reaction": _norm_reaction_for_card(extra.get("reaction"), anonymizer),
+            "pre_state": norm_pre_state,
+            "ashare_context": card_context,
+            "source": source,
             "bars": SCards._bars_text(win.tail(raw_n)) if not win.empty else "",
             "bars_struct": SCards.structure_text(win.iloc[:-raw_n], len(win)) if len(win) > raw_n else "",
             "h1_bars": SCards._bars_text(d1_win.tail(raw_n)) if not d1_win.empty else "",
@@ -779,8 +1722,11 @@ def _extract_ashare_trading_cards(
                 "end_trade_date": int(end_trade_date),
                 "available_at": int(card_avail),
                 "label_end_trade_date": label_end_td,
+                "counterfactual_end_trade_date": cf_end_td,
+                "reaction_end_trade_date": react_end_td,
                 "end_bar_index": int(end_bar_idx),
                 "split": split,
+                "source": source,
                 "ashare": True,
                 "timeframe": "60m",
                 "high_timeframe": "1d",
@@ -931,6 +1877,134 @@ def _append_episode_csv(ep_dict: dict, csv_path: Path) -> None:
             w.writerow(row)
 
 
+def _log_selection_skip(
+    episodes_dir: Path,
+    *,
+    as_of_date: int,
+    split: str,
+    regime: str,
+    reason: str,
+    decider: str,
+    candidates_seen: int,
+) -> None:
+    """P1-B: keep an auditable record when the selector decides to skip."""
+    rec = {
+        "as_of_date": int(as_of_date),
+        "split": str(split),
+        "regime": str(regime or ""),
+        "reason": str(reason or ""),
+        "decider": str(decider or ""),
+        "candidates_seen": int(candidates_seen or 0),
+    }
+    try:
+        with _skip_lock:
+            _append_jsonl(Path(episodes_dir) / "selection_skips.jsonl", [rec])
+    except OSError:
+        pass
+
+
+def _episode_entry_decision(ep: dict) -> dict | None:
+    """The pending order that eventually filled (mirrors sim/environment_stats)."""
+    pending: dict | None = None
+    for step in ep.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        decision = step.get("decision") if isinstance(step.get("decision"), dict) else {}
+        action = decision.get("action")
+        if action == "filled":
+            return pending
+        if (step.get("extra") or {}).get("applied") is False:
+            continue
+        if action in ("place_limit", "place_stop"):
+            pending = decision
+        elif action == "cancel":
+            pending = None
+    return None
+
+
+def _episode_market_regime(ep: dict) -> str:
+    meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
+    val = meta.get("market_regime")
+    if val:
+        return str(val)
+    sel = meta.get("selection") if isinstance(meta.get("selection"), dict) else {}
+    for key in ("market_regime", "model_regime", "regime"):
+        if sel.get(key):
+            return str(sel[key])
+    return ""
+
+
+def _episode_sector_bucket(ep: dict) -> str:
+    meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
+    if meta.get("sector_rank_bucket"):
+        return str(meta["sector_rank_bucket"])
+    sel = meta.get("selection") if isinstance(meta.get("selection"), dict) else {}
+    if sel.get("sector_rank_bucket"):
+        return str(sel["sector_rank_bucket"])
+    rank = meta.get("sector_rank", sel.get("sector_rank"))
+    total = meta.get("sector_total", sel.get("sector_total"))
+    return _sector_rank_bucket(rank, total)
+
+
+def _is_unsellable_deferred(ep: dict) -> bool:
+    meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
+    if meta.get("unsellable_deferred"):
+        return True
+    outcome = str(ep.get("outcome") or "")
+    return outcome in ("跌停无法卖出", "数据结束未平仓(不可卖)") or "不可卖" in outcome
+
+
+def ashare_environment_stats(episodes: list[dict]) -> list[dict]:
+    """P2: group traded episodes by decider/split/cycle/action/regime/sector bucket."""
+    groups: dict[tuple, list[float]] = {}
+    gross_groups: dict[tuple, list[float]] = {}
+    for ep in episodes or []:
+        if not isinstance(ep, dict):
+            continue
+        entry = _episode_entry_decision(ep)
+        if not entry:
+            continue
+        measure = None
+        for key in ("net_R", "result_R"):
+            val = ep.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                measure = float(val)
+                break
+        if measure is None:
+            continue
+        meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
+        key = (
+            str(meta.get("decider") or "unknown"),
+            str(meta.get("split") or "unknown"),
+            str(entry.get("cycle") or ep.get("cycle") or "unknown"),
+            str(entry.get("action") or "unknown"),
+            _episode_market_regime(ep) or "unknown",
+            _episode_sector_bucket(ep) or "unknown",
+        )
+        groups.setdefault(key, []).append(measure)
+        gross = ep.get("gross_R")
+        if isinstance(gross, (int, float)) and not isinstance(gross, bool) and math.isfinite(float(gross)):
+            gross_groups.setdefault(key, []).append(float(gross))
+    rows: list[dict] = []
+    for key in sorted(groups):
+        rs = groups[key]
+        gs = gross_groups.get(key, [])
+        decider, split, cycle, action, regime, bucket = key
+        rows.append({
+            "decider": decider,
+            "split": split,
+            "cycle": cycle,
+            "action": action,
+            "market_regime": regime,
+            "sector_rank_bucket": bucket,
+            "count": len(rs),
+            "win_rate": round(sum(1 for r in rs if r > 0) / len(rs), 6),
+            "mean_net_R": round(sum(rs) / len(rs), 6),
+            "mean_gross_R": round(sum(gs) / len(gs), 6) if gs else None,
+        })
+    return rows
+
+
 def update_summary_json(
     episodes_dir: Path = EPISODES_DIR,
     summary_path: Path = SUMMARY_JSON,
@@ -969,6 +2043,8 @@ def update_summary_json(
             return {
                 "episodes": len(items),
                 "traded": len(nets),
+                "entry_rate": round(len(nets) / len(items), 4) if items else None,
+                "unsellable_deferred": sum(1 for x in items if _is_unsellable_deferred(x)),
                 "win_rate": round(wins / len(nets), 4) if nets else None,
                 "avg_gross_R": round(sum(grosses) / len(grosses), 4) if grosses else None,
                 "avg_cost_R": round(sum(costs) / len(costs), 4) if costs else None,
@@ -981,17 +2057,40 @@ def update_summary_json(
         train_eps = [e for e in episodes if (e.get("meta") or {}).get("split") == "train"]
         test_eps = [e for e in episodes if (e.get("meta") or {}).get("split") == "test"]
         trading_cards_total = 0
+        attributed_cards = 0
         if cards_dir.exists():
             for p in cards_dir.glob("*.jsonl"):
-                trading_cards_total += len(_load_jsonl(p))
+                # 下划线开头是压缩日志等辅助文件，绝不是经验卡。
+                if p.name.startswith("_"):
+                    continue
+                for c in _load_jsonl(p):
+                    trading_cards_total += 1
+                    if isinstance(c, dict) and _card_action_credit(c) is not None:
+                        attributed_cards += 1
         sel_stats = SelectionCardStore(selection_cards_dir).stats()
 
+        by_decider_items: dict[str, list[dict]] = {"ai": [], "dummy": []}
+        for e in episodes:
+            meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+            dec = str(meta.get("decider") or "unknown")
+            by_decider_items.setdefault(dec, []).append(e)
+        by_decider = {dec: _agg(items) for dec, items in sorted(by_decider_items.items())}
+
+        traded_total = len([e for e in episodes if e.get("net_R") is not None])
         summary = {
             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "total_episodes": len(episodes),
             "overall": _agg(episodes),
             "train": _agg(train_eps),
             "test": _agg(test_eps),
+            "by_decider": by_decider,
+            "ashare_environment_stats": ashare_environment_stats(episodes),
+            "entry_rate": round(traded_total / len(episodes), 4) if episodes else None,
+            "unsellable_deferred": sum(1 for e in episodes if _is_unsellable_deferred(e)),
+            "attributed_card_ratio": (
+                round(attributed_cards / trading_cards_total, 4)
+                if trading_cards_total else None
+            ),
             "cards": {
                 "trading_cards": trading_cards_total,
                 "selection_cards": sel_stats["total"],
@@ -1061,6 +2160,7 @@ def run_ashare_episode(
         pool["market_regime"], as_of, max_cards=10,
         forbidden_codes=forbidden_codes,
         forbidden_names=audit_names,
+        source_filter=("ai" if decider_name != "dummy" else None),
     )
     sel_cards_txt = sel_store.format_cards_text(
         sel_cards,
@@ -1071,10 +2171,28 @@ def run_ashare_episode(
 
     chosen_alias = str(sel_res.get("select", "skip"))
     if chosen_alias == "skip":
+        _log_selection_skip(
+            episodes_dir,
+            as_of_date=as_of,
+            split=split,
+            regime=pool.get("market_regime") or "",
+            reason=str(sel_res.get("thesis") or ""),
+            decider=decider_name,
+            candidates_seen=len(pool.get("candidates") or []),
+        )
         _stop("skipped")
         return None
     chosen = next((c for c in pool["candidates"] if c["alias"] == chosen_alias), None)
     if chosen is None:
+        _log_selection_skip(
+            episodes_dir,
+            as_of_date=as_of,
+            split=split,
+            regime=pool.get("market_regime") or "",
+            reason=f"未知选股代号: {chosen_alias}",
+            decider=decider_name,
+            candidates_seen=len(pool.get("candidates") or []),
+        )
         _stop("skipped")
         return None
     chosen["selected"] = True
@@ -1178,9 +2296,67 @@ def run_ashare_episode(
             ref_ct = int(frame["time"].iloc[-1]) + 3600
         return daily_closed_before(df_1d_norm, ref_ct, HIGH_CONTEXT_BARS)
 
-    def _card_provider(cycle: str, around_time: int | None = None) -> str:
+    def _card_provider(
+        cycle: str,
+        around_time: int | None = None,
+        *,
+        market_context: dict | None = None,
+        ctx: pd.DataFrame | None = None,
+        state: Any = None,
+    ) -> str:
+        live_ctx = market_context if isinstance(market_context, dict) and market_context else None
+        if live_ctx is None and isinstance(ctx, pd.DataFrame) and not ctx.empty:
+            try:
+                win60 = ctx
+                d1 = _daily_provider(win60)
+                zone = None
+                if win60 is not None and not win60.empty:
+                    tail = win60.tail(20)
+                    up = float(tail["high"].max())
+                    lo = float(tail["low"].min())
+                    if up > lo:
+                        zone = {"upper": up, "lower": lo}
+                pre_state = None
+                if state is not None:
+                    pos = getattr(state, "position", None)
+                    pend = getattr(state, "pending", None)
+                    # EpisodeState 没有 t1_locked 属性：持仓在场时按真实规则现算，
+                    # 否则同日买入的仓位会被误判为"已解锁"而漏掉 T+1 约束。
+                    t1_locked_val = getattr(state, "t1_locked", None)
+                    if (
+                        t1_locked_val is None
+                        and pos is not None
+                        and win60 is not None
+                        and not win60.empty
+                    ):
+                        try:
+                            t1_locked_val = bool(
+                                AShareRules().is_locked_t1(pos, win60.iloc[-1])
+                            )
+                        except Exception:
+                            t1_locked_val = True
+                    pre_state = {
+                        "position": asdict(pos) if pos is not None else None,
+                        "pending": asdict(pend) if pend is not None else None,
+                        "t1_locked": t1_locked_val,
+                        "limit_down_locked": getattr(state, "limit_down_locked", None),
+                    }
+                rel_label = ""
+                if win60 is not None and "rel_label" in win60.columns and not win60.empty:
+                    rel_label = str(win60["rel_label"].iloc[-1] or "")
+                live_ctx = extract_ashare_card_context(
+                    win60, d1,
+                    zone=zone,
+                    sector_ctx=sector_ctx,
+                    pre_state=pre_state,
+                    rel_label=rel_label,
+                )
+            except Exception:
+                live_ctx = None
         return _pick_ashare_trading_cards_text(
             cycle, as_of, cards_dir,
+            source_filter=("ai" if decider_name != "dummy" else None),
+            market_context=live_ctx,
             forbidden_codes=forbidden_codes,
             forbidden_names=audit_names,
         )
@@ -1229,16 +2405,7 @@ def run_ashare_episode(
                 pass
         # 捕获开局 plan 的 trace（decider.last_trace 之后会被 decide 覆盖）。
         plan_trace_holder: dict[str, Any] = {}
-        original_plan = getattr(inner, "plan", None)
-        if callable(original_plan):
-            def _plan_with_trace(warmup, _orig=original_plan, _inner=inner):
-                result = _orig(warmup)
-                plan_trace_holder["trace"] = _trim_trace(getattr(_inner, "last_trace", None))
-                return result
-            try:
-                inner.plan = _plan_with_trace
-            except Exception:
-                pass
+        _install_plan_trace_capture(inner, plan_trace_holder)
         wrapper = AnonymizedDeciderWrapper(
             inner,
             anonymizer,
@@ -1292,7 +2459,10 @@ def run_ashare_episode(
             default=start_index,
         )
         end_bar_idx = min(end_bar_idx, len(df_60m) - 1)
-        end_trade_date = int(df_60m["trade_date"].iloc[end_bar_idx])
+        fallback_td = int(df_60m["trade_date"].iloc[end_bar_idx])
+        # P0-1: reviews (counterfactual/reaction) may have observed bars past the
+        # last indexed step; the true end date must include them.
+        end_trade_date = _episode_observed_end_trade_date(ep_dict, df_60m, fallback_td)
 
         forward_eval = _compute_forward_eval(cache, code, as_of)
         available_at = max(
@@ -1337,6 +2507,10 @@ def run_ashare_episode(
             "high_timeframe": "1d",
             "decider": decider_name,
             "model": model_name,
+            "market_regime": pool.get("market_regime") or "",
+            "model_regime": sel_res.get("regime") or pool.get("market_regime") or "",
+            "sector_rank": chosen.get("sector_rank"),
+            "sector_total": len(pool.get("industry_ranks") or []) or None,
             "calls": total_calls,
             "prompt_tokens": total_prompt_tokens,
             "completion_tokens": total_comp_tokens,
@@ -1350,7 +2524,8 @@ def run_ashare_episode(
                 "trace": _trim_trace(sel_res.get("trace")),
             },
             "forward_eval": forward_eval,
-            "plan_trace": plan_trace_holder.get("trace"),
+            "plan_trace": plan_trace_holder.get("initial"),
+            "rezone_traces": plan_trace_holder.get("rezones", []),
             "audit": audit_summary,
             "labels": {},
             "chart": _build_chart_payload(df_60m, df_1d, start_index, as_of, trading_dates=all_tds),
@@ -1378,13 +2553,18 @@ def run_ashare_episode(
                 ep_dict, df_60m, df_1d, anonymizer,
                 as_of_date=as_of, end_trade_date=end_trade_date, trading_dates=all_tds,
                 split=split,
+                source=decider_name,
+                sector_ctx=sector_ctx,
                 forbidden_codes=forbidden_codes,
                 forbidden_names=audit_names,
             )
             _save_ashare_trading_cards(
                 t_cards, cards_dir,
+                allow_ai_compress=(decider_name != "dummy"),
                 forbidden_codes=forbidden_codes,
                 forbidden_names=audit_names,
+                as_of_date=as_of,
+                source_filter=("ai" if decider_name != "dummy" else "dummy"),
             )
 
             # 选股卡额外要求未来收益已揭晓日期不超过训练期末尾。
@@ -1392,7 +2572,11 @@ def run_ashare_episode(
                 sel_store.save_card({
                     "card_id": f"selcard_{episode_id}",
                     "episode_id": episode_id,
-                    "regime": sel_res.get("regime") or pool["market_regime"],
+                    # P1-B: read & write always bucket by the pool regime; the model's
+                    # own regime is metadata only, so retrieval never misses the card.
+                    "regime": pool["market_regime"],
+                    "model_regime": sel_res.get("regime") or pool["market_regime"],
+                    "source": decider_name,
                     "as_of_date": as_of,
                     "end_trade_date": end_trade_date,
                     "available_at": available_at,
@@ -1460,7 +2644,7 @@ def _default_decider_factory(decider_type: str):
     if decider_type == "ai":
         def _factory(*, anonymizer, daily_provider, sector_ctx, as_of_date, card_provider):
             builder = _AsharePromptBuilder()
-            return AIDecider(
+            kwargs: dict[str, Any] = dict(
                 card_provider=card_provider,
                 around_time=as_of_date,
                 prompt_builder=builder,
@@ -1468,6 +2652,14 @@ def _default_decider_factory(decider_type: str):
                 daily_provider=daily_provider,
                 sector_context=sector_ctx,
             )
+            # Track A owns sim/ai_decider.py; only pass the kwarg when it exists.
+            try:
+                params = inspect.signature(AIDecider.__init__).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "enforce_min_tp1" in params:
+                kwargs["enforce_min_tp1"] = True
+            return AIDecider(**kwargs)
         return _factory
 
     def _dummy_factory(*, anonymizer, daily_provider, sector_ctx, as_of_date, card_provider):
