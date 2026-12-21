@@ -632,74 +632,182 @@ class AShareCache:
         return out.sort_values("ret_20d", ascending=False, na_position="last").reset_index(drop=True)
 
     def has_60m_coverage(self, code: str, begin_date: int, end_date: int) -> bool:
-        """Return True if cached 60m bars sufficiently cover [begin_date, end_date]."""
+        """Return True iff every active day in [begin_date, end_date] has all 4 60m slots."""
         b = int(begin_date)
         e = int(end_date)
         if b > e:
             return False
 
         with self._lock:
-            bar_dates_rows = self._conn.execute(
+            slot_rows = self._conn.execute(
                 """
-                SELECT DISTINCT trade_date FROM bars_60m
+                SELECT trade_date, slot FROM bars_60m
                 WHERE code = ? AND trade_date >= ? AND trade_date <= ?
-                ORDER BY trade_date ASC
                 """,
                 (code, b, e),
             ).fetchall()
             daily_active_rows = self._conn.execute(
                 """
-                SELECT trade_date FROM daily_bars
+                SELECT trade_date, COALESCE(is_suspended, 0) FROM daily_bars
                 WHERE code = ? AND trade_date >= ? AND trade_date <= ?
-                  AND COALESCE(is_suspended, 0) = 0
                 ORDER BY trade_date ASC
                 """,
                 (code, b, e),
             ).fetchall()
 
-        bar_dates = {int(r[0]) for r in bar_dates_rows}
-        if not bar_dates:
+        slots_by_date: dict[int, set[str]] = {}
+        for r in slot_rows:
+            slots_by_date.setdefault(int(r[0]), set()).add(str(r[1]))
+
+        canonical = {"09:30", "10:30", "13:00", "14:00"}
+        if daily_active_rows:
+            # 只要求非停牌交易日；整段停牌 -> 无需 60m 数据（空集视为满足）。
+            expected = [int(r[0]) for r in daily_active_rows if not int(r[1] or 0)]
+            return all(canonical.issubset(slots_by_date.get(d, set())) for d in expected)
+        expected = list(self.get_trading_dates(b, e))
+        if not expected:
+            expected = sorted(slots_by_date)
+        if not expected:
             return False
 
-        if daily_active_rows:
-            expected = {int(r[0]) for r in daily_active_rows}
-            covered = len(bar_dates & expected)
-            return covered >= max(1, math.ceil(len(expected) * 0.95))
-
-        cal_dates = self.get_trading_dates(b, e)
-        if cal_dates:
-            expected = set(cal_dates)
-            covered = len(bar_dates & expected)
-            return covered >= max(1, math.ceil(len(expected) * 0.95))
-
-        return min(bar_dates) <= b and max(bar_dates) >= e
+        return all(canonical.issubset(slots_by_date.get(d, set())) for d in expected)
 
     def get_forward_daily_returns(
         self,
         code: str,
         as_of_date: int,
         horizons: tuple[int, ...] = (5, 10, 20),
-    ) -> dict[str, float | None]:
-        """Compute forward adjusted close returns starting from as_of_date."""
+    ) -> dict[str, float | int | None]:
+        """Compute calendar-aligned forward adjusted-close returns from as_of_date.
+
+        For horizon h the target is the exact trading date ``calendar[pos+h]``;
+        a missing stock row on that date yields ``None`` (never shifts to the
+        next available row). Also reports ``date_{h}d`` and ``max_maturity_date``.
+        """
         as_of = int(as_of_date)
-        result: dict[str, float | None] = {f"ret_{int(h)}d": None for h in horizons}
+        hs = [int(h) for h in horizons]
+        result: dict[str, float | int | None] = {}
+        for h in hs:
+            result[f"ret_{h}d"] = None
+            result[f"date_{h}d"] = None
+        result["max_maturity_date"] = None
+        if not hs:
+            return result
+
+        cal = self.get_trading_dates()
+        if not cal:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT trade_date FROM daily_bars
+                    WHERE code = ? ORDER BY trade_date ASC
+                    """,
+                    (code,),
+                ).fetchall()
+            cal = [int(r[0]) for r in rows]
+        if not cal:
+            return result
+
+        try:
+            pos = cal.index(as_of)
+        except ValueError:
+            return result
+
+        targets: list[int | None] = [
+            cal[pos + h] if (h >= 0 and pos + h < len(cal)) else None for h in hs
+        ]
+        for h, td in zip(hs, targets):
+            result[f"date_{h}d"] = td
+
+        end = max([as_of] + [td for td in targets if td is not None])
         df = self.load_daily_adjusted(
             code,
             as_of_date=as_of,
             start_date=as_of,
-            end_date=99991231,
+            end_date=end,
         )
-        if df.empty or int(df["trade_date"].iloc[0]) != as_of:
+        if df.empty:
             return result
-        closes = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
-        base = closes[0]
-        if not np.isfinite(base) or base <= 0.0:
+
+        closes: dict[int, float] = {}
+        active: dict[int, bool] = {}
+        for _, row in df.iterrows():
+            try:
+                td = int(row["trade_date"])
+            except (TypeError, ValueError):
+                continue
+            close_val = _opt_float(row.get("close"))
+            susp_val = _opt_int(row.get("is_suspended"), 0)
+            try:
+                suspended = bool(susp_val)
+            except (TypeError, ValueError):
+                suspended = True
+            if close_val is not None:
+                closes[td] = close_val
+            active[td] = (not suspended) and close_val is not None and close_val > 0.0
+
+        base = closes.get(as_of)
+        if base is None or not np.isfinite(base) or base <= 0.0 or not active.get(as_of, False):
             return result
-        for h in horizons:
-            hi = int(h)
-            if 0 <= hi < len(closes) and np.isfinite(closes[hi]):
-                result[f"ret_{hi}d"] = float(closes[hi] / base - 1.0)
+
+        for h, td in zip(hs, targets):
+            if td is None or not active.get(td, False):
+                continue
+            close_h = closes.get(td)
+            if close_h is None or not np.isfinite(close_h):
+                continue
+            result[f"ret_{h}d"] = float(close_h / base - 1.0)
+
+        maturities = [
+            int(result[f"date_{h}d"])
+            for h in hs
+            if result[f"ret_{h}d"] is not None and result[f"date_{h}d"] is not None
+        ]
+        result["max_maturity_date"] = max(maturities) if maturities else None
         return result
+
+    def get_index_forward_returns_by_dates(
+        self,
+        index_code: str,
+        as_of_date: int,
+        target_dates: dict[int, int],
+    ) -> dict[int, float | None]:
+        """Benchmark return from as_of_date to each EXACT target date (never shifts)."""
+        as_of = int(as_of_date)
+        out: dict[int, float | None] = {int(h): None for h in target_dates}
+        valid_targets = [int(td) for td in target_dates.values() if td is not None]
+        if not valid_targets:
+            return out
+        end = max([as_of] + valid_targets)
+        df = self._query_df(
+            """
+            SELECT trade_date, close FROM index_daily
+            WHERE code = ? AND trade_date >= ? AND trade_date <= ?
+            ORDER BY trade_date ASC
+            """,
+            (index_code, as_of, end),
+        )
+        if df.empty:
+            return out
+        closes: dict[int, float] = {}
+        for td, c in zip(df["trade_date"], pd.to_numeric(df["close"], errors="coerce")):
+            try:
+                closed = int(td)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(c):
+                closes[closed] = float(c)
+        base = closes.get(as_of)
+        if base is None or base <= 0.0:
+            return out
+        for h, td in target_dates.items():
+            if td is None:
+                continue
+            close_h = closes.get(int(td))
+            if close_h is None:
+                continue
+            out[int(h)] = float(close_h / base - 1.0)
+        return out
 
     def stats(self) -> dict:
         """Return summary statistics of cached tables."""

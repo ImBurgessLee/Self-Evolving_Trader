@@ -7,6 +7,8 @@ set "UI_LIB=%ROOT%..\galaxy_ui_lib"
 if not exist "%UI_LIB%" set "UI_LIB=F:\量化思考学习和测试\galaxy_ui_lib"
 set "PYTHONPATH=%UI_LIB%;%ROOT%;%PYTHONPATH%"
 
+if "%ASHARE_PORT%"=="" set "ASHARE_PORT=8877"
+
 set "PY=F:\投资分析\venv\Scripts\python.exe"
 if not exist "%PY%" (
     echo [错误] 未找到 Python 环境: %PY%
@@ -16,9 +18,9 @@ if not exist "%PY%" (
 
 echo ==================================================
 echo   Self-Evolving Trader · A股工作台
-echo   访问地址: http://127.0.0.1:8877/ashare
+echo   访问地址: http://127.0.0.1:%ASHARE_PORT%/ashare
 echo ==================================================
 
-start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:8877/ashare"
+start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:%ASHARE_PORT%/ashare"
 "%PY%" -m ashare.server
 endlocal

@@ -19,7 +19,9 @@ class AIDecider:
     def __init__(self, card_provider=None, around_time: int | None = None,
                  max_tokens_plan=None, max_tokens_decide=None, temperature=0.3,
                  *, prompt_builder=None, state_formatter=None,
-                 daily_provider=None, sector_context: dict | None = None):
+                 daily_provider=None, sector_context: dict | None = None,
+                 pre_call_audit=None,
+                 disable_legacy_replay_context: bool | None = None):
         self.card_provider = card_provider
         self.around_time = around_time
         self.mtp = max_tokens_plan
@@ -29,6 +31,12 @@ class AIDecider:
         self.state_formatter = state_formatter
         self.daily_provider = daily_provider
         self.sector_context = sector_context
+        self.pre_call_audit = pre_call_audit
+        self.disable_legacy_replay_context = (
+            (prompt_builder is not None)
+            if disable_legacy_replay_context is None
+            else bool(disable_legacy_replay_context)
+        )
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
@@ -43,6 +51,12 @@ class AIDecider:
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
+        # P0-2: audit BEFORE any HTTP request; PromptLeakError propagates so
+        # zero network calls are made.
+        if self.pre_call_audit is not None:
+            res = self.pre_call_audit(phase, system, user)
+            if res:
+                raise RuntimeError("Prompt leak blocked: " + "; ".join(str(x) for x in res))
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
@@ -77,6 +91,10 @@ class AIDecider:
         self.usage["calls"] += 1
 
     def _observe(self, frame):
+        if self.disable_legacy_replay_context and self.market_provider is None:
+            # A 股路径已注入 prompt_builder：绝不再回落到旧的 replay_market 上下文。
+            self.market_context = {}
+            return
         from .data import replay_market
         self.market_context = {}
         try:
@@ -142,7 +160,8 @@ class AIDecider:
         def _parse(dd):
             cyc = dd.get("cycle", "震荡区间")
             cyc = cyc if cyc in C.CYCLES else "震荡区间"
-            up, lo = float(dd.get("upper")), float(dd.get("lower"))
+            # skip>0 时不要求给出正区间，缺失的 upper/lower 默认 0.0。
+            up, lo = _f(dd.get("upper")), _f(dd.get("lower"))
             if up < lo:
                 up, lo = lo, up
             return cyc, up, lo, _clip_skip(dd.get("skip", 0))
@@ -316,6 +335,15 @@ def _parse_plan_json(text: str) -> dict:
     data = llm.extract_json(text)
     if not isinstance(data, dict):
         raise ValueError("开局区间必须是 JSON 对象")
+    try:
+        skip = int(data.get("skip") or 0)
+    except (TypeError, ValueError):
+        skip = 0
+    if skip > 0:
+        # 主动跳过时允许没有 upper/lower（或为 0），由 plan() 的 _parse 兜底 0.0。
+        data["upper"] = data.get("upper", 0.0)
+        data["lower"] = data.get("lower", 0.0)
+        return data
     for field in ("upper", "lower"):
         value = data.get(field)
         try:

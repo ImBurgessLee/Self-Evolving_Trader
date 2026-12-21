@@ -156,6 +156,10 @@
               <span><b class="vl" style="--c:var(--ev-tp1)"></b>TP1半仓</span>
               <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
             </div>
+            <div class="seg-group seg-sm" id="viewModeGroup" role="group" aria-label="60m图表回放口径">
+              <button type="button" class="seg-btn active" data-view="causal" title="逐步因果：严格截断当前步之后的K线、EMA与成交量">逐步因果</button>
+              <button type="button" class="seg-btn" data-view="full" title="全路径复盘：显示全部K线并保留未来遮罩">全路径</button>
+            </div>
             <div class="ph-meta" id="chartStepMeta">—</div>
           </div>
           <div class="chart-wrap">
@@ -351,6 +355,6 @@
   </dialog>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/ashare.js?v=2"></script>
+  <script src="/static/ashare.js?v=5"></script>
 </body>
 </html>

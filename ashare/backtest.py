@@ -9,6 +9,7 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import asdict
@@ -26,7 +27,7 @@ from sim.ashare_rules import AShareCosts, AShareRules
 from sim.engine import BarDecision, EpisodeState, ZonePlan, run_episode
 
 from . import prompts as AP
-from .anonymizer import AnonymizedDeciderWrapper, EpisodeAnonymizer
+from .anonymizer import AnonymizedDeciderWrapper, EpisodeAnonymizer, audit_card_payload
 from .cache import AShareCache
 from .calendar import daily_closed_before, format_relative_labels
 from .config import (
@@ -58,6 +59,8 @@ from .selector import AISelector, DummySelector, build_candidate_pool
 _csv_lock = threading.Lock()
 _cards_lock = threading.RLock()
 _summary_lock = threading.Lock()
+# sim.config 是进程级全局状态：A 股回测临时覆盖期间必须串行化，避免并发局互相污染。
+_CFG_LOCK = threading.RLock()
 
 CSV_FIELDS = [
     "episode_id", "split", "as_of_date", "code", "name", "alias", "sector",
@@ -72,9 +75,13 @@ CSV_FIELDS = [
 class AShareDummyDecider:
     """离线仅做多确定性交易决策器（用于端到端冒烟与无 API 回测验证）。"""
 
-    def __init__(self, *, daily_provider=None, sector_context: dict | None = None):
+    def __init__(self, *, daily_provider=None, sector_context: dict | None = None,
+                 anchor_trade_date: int | None = None,
+                 trading_dates: list[int] | None = None):
         self.daily_provider = daily_provider
         self.sector_context = sector_context
+        self.anchor_trade_date = anchor_trade_date
+        self.trading_dates = trading_dates
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_trace: dict | None = None
         self.last_cycle = "震荡区间"
@@ -96,7 +103,8 @@ class AShareDummyDecider:
         self.last_cycle = cycle
         daily_df = self.daily_provider(warmup) if self.daily_provider else None
         sys_p, usr_p = AP.build_plan_prompt(
-            warmup, min_gap=min_gap, atr=atr, daily_df=daily_df, sector_ctx=self.sector_context
+            warmup, min_gap=min_gap, atr=atr, daily_df=daily_df, sector_ctx=self.sector_context,
+            anchor_trade_date=self.anchor_trade_date, trading_dates=self.trading_dates,
         )
         self.last_trace = {
             "phase": "plan",
@@ -123,6 +131,7 @@ class AShareDummyDecider:
         sys_p, usr_p = AP.build_decide_prompt(
             ctx, state_text, self.last_cycle, "", min_tp1_pts=SC.MIN_TP1_ATR * atr,
             atr=atr, daily_df=daily_df, sector_ctx=self.sector_context,
+            anchor_trade_date=self.anchor_trade_date, trading_dates=self.trading_dates,
         )
 
         dec = BarDecision(action="hold", upper=upper, lower=lower, cycle=self.last_cycle, reason="观望等待")
@@ -205,12 +214,190 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     os.replace(tmp, path)
 
 
-def _save_ashare_trading_cards(cards: list[dict], cards_dir: Path) -> int:
+def _trading_card_available_at(card: dict) -> int | None:
+    """A 股交易卡的有效可得日：所有已揭晓日期的最大值（fail-closed）。
+
+    任何非空日期字段不是真实日历日 -> 返回 None（该卡不可用于训练/提示词）。
+    `after` 里出现「最大浮盈/最大浮亏」即含退场后 MFE/MAE 摘要，必须能证明
+    标签截止日（meta.label_end_trade_date）存在且合法，否则无法证明没有偷看
+    退场后的未来 K 线，fail-closed 丢弃。
+    """
+    if not isinstance(card, dict):
+        return None
+    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    after_text = str(card.get("after") or "")
+    if "最大浮盈" in after_text or "最大浮亏" in after_text:
+        if _to_date_int(meta.get("label_end_trade_date")) is None:
+            return None
+    dates: list[int] = []
+    for val in (
+        card.get("available_at"),
+        meta.get("available_at"),
+        meta.get("end_trade_date"),
+        meta.get("label_end_trade_date"),
+    ):
+        d = _to_date_int(val)
+        if d is None:
+            if val is None:
+                continue
+            # 非空但非法日期 -> 无法证明可得日，fail-closed。
+            return None
+        dates.append(d)
+    return max(dates) if dates else None
+
+
+_KNOWN_IDENTITIES_CACHE: dict[str, tuple[list[str], list[str]]] = {}
+_KNOWN_IDENTITIES_LOCK = threading.Lock()
+
+
+def _load_known_stock_identities(cache) -> tuple[list[str], list[str]]:
+    """一次读取 cache.stock_meta 的全部真实代码/名称，并按 cache 进程内缓存。
+
+    P0-2：写卡/读卡渲染时要把本市场已知股票名称也当黑名单，否则旧卡里
+    写死某个真实股票名会绕过审计。名称只收 `len(name) >= 2`，避免单字
+    噪音误伤正常中文叙述。代码不在这里全量回传审计（已有裸 6 位正则
+    O(text_len) 覆盖），只作为调用方挑选候选时使用。
+    """
+    key = str(getattr(cache, "db_path", "") or id(cache))
+    with _KNOWN_IDENTITIES_LOCK:
+        cached = _KNOWN_IDENTITIES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    codes: list[str] = []
+    names: list[str] = []
+    seen_codes: set[str] = set()
+    seen_names: set[str] = set()
+    rows: list[Any] = []
+    try:
+        meta = cache.get_stock_meta()
+    except Exception:
+        meta = None
+    try:
+        if isinstance(meta, pd.DataFrame):
+            rows = meta.to_dict(orient="records")
+        else:
+            rows = list(meta or [])
+    except Exception:
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if code and code not in seen_codes:
+            seen_codes.add(code)
+            codes.append(code)
+        if len(name) >= 2 and name not in seen_names:
+            seen_names.add(name)
+            names.append(name)
+    result = (codes, names)
+    with _KNOWN_IDENTITIES_LOCK:
+        _KNOWN_IDENTITIES_CACHE[key] = result
+    return result
+
+
+def _render_single_trading_card(card: dict, index: int = 1) -> str:
+    """把一张归一化 A 股交易经验卡渲染成提示词文本（写卡与读取共用）。"""
+    c = card or {}
+    d = c.get("decision") or {}
+    res = c.get("result") or {}
+    base, high = "60m", "1d"
+    raw_h = "开,高,低,收,ema20,量"
+    parts = [f"[交易例{index} {_ashare_credit_label(c)} 周期={c.get('cycle', '')}]"]
+
+    cf = c.get("counterfactual") or {}
+    delta_r = cf.get("delta_R")
+    if isinstance(delta_r, (int, float)) and not isinstance(delta_r, bool) and math.isfinite(float(delta_r)):
+        parts.append(f"动作相对不动的模拟净差={float(delta_r):.6g}R（之后均不干预，非整局收益）")
+        if cf.get("action_R") is not None and cf.get("hold_R") is not None:
+            parts.append(
+                f"后续{cf.get('bars', '?')}根：执行{float(cf['action_R']):.5g}R，"
+                f"不动{float(cf['hold_R']):.5g}R"
+            )
+        if cf.get("timing_delta_R") is not None:
+            delayed = cf.get("delayed_R")
+            try:
+                delayed_txt = f"{float(delayed):.5g}R"
+            except (TypeError, ValueError):
+                delayed_txt = "?"
+            parts.append(
+                f"同价挂单推迟一根为{delayed_txt}，立即挂单相对延迟"
+                f"{float(cf['timing_delta_R']):+.5g}R"
+            )
+        changes = cf.get("changes")
+        if isinstance(changes, dict) and changes:
+            parts.append(
+                "本次调整（合计贡献）："
+                + "，".join(f"{k} {pair[0]}→{pair[1]}" for k, pair in changes.items() if len(pair) == 2)
+            )
+
+    reaction = c.get("reaction") or {}
+    if reaction:
+        items = []
+        for label, key in (("高", "next_high_change"), ("低", "next_low_change"), ("收", "next_close_change")):
+            val = reaction.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                items.append(f"{label}{float(val):+.6g}")
+        if items:
+            parts.append("下一根相对决策收盘价：" + "，".join(items))
+    if c.get("zone_text"):
+        parts.append(f"当时支撑阻力: {c['zone_text']}")
+    if c.get("zone_reason"):
+        parts.append(f"支撑阻力理由: {c['zone_reason']}")
+
+    for name, struct, raw_bars in (
+        (f"{high}大周期", c.get("h1_struct", ""), c.get("h1_bars", "")),
+        (f"{base}", c.get("bars_struct", ""), c.get("bars", "")),
+    ):
+        if struct:
+            parts.append(f"{name} 较早走势(只列关键结构):\n{_indent_text(struct)}")
+        if raw_bars:
+            rows = str(raw_bars).split(";")
+            cols = len(rows[0].split(",")) if rows else 0
+            hdr = "开,高,低,收,ema20,量,净量,cvd" if cols >= 8 else raw_h
+            parts.append(f"{name} 最近{len(rows)}根({hdr}): {raw_bars}")
+
+    parts.append(f"当时的想法: {c.get('reason', '')}")
+    parts.append(
+        f"当时决策: {d.get('action')} {d.get('side', '')} 入场{d.get('entry')} 止损{d.get('sl')} "
+        f"tp1={d.get('tp1')} tp2={d.get('tp2')}"
+    )
+    if c.get("after") and d.get("action") in ("place_stop", "place_limit"):
+        parts.append(f"之后发生: {c['after']}")
+    total = f"{res['R']}R" if res.get("R") is not None else "无成交收益"
+    parts.append(f"整局结果（不代表每步贡献）: {res.get('outcome', '')} {total}")
+    return "\n".join(parts)
+
+
+def _save_ashare_trading_cards(
+    cards: list[dict],
+    cards_dir: Path,
+    *,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+) -> int:
     if not cards:
         return 0
     cards_dir.mkdir(parents=True, exist_ok=True)
     by_cycle: dict[str, list[dict]] = {}
     for c in cards:
+        if not isinstance(c, dict):
+            continue
+        meta = c.get("meta") if isinstance(c.get("meta"), dict) else {}
+        split = c.get("split") if c.get("split") is not None else meta.get("split")
+        if str(split) != "train":
+            continue
+        avail = _trading_card_available_at(c)
+        if avail is None or avail > int(TRAIN_END):
+            continue
+        # P0-2: 写卡前审计叙述字段 + 渲染文本，泄露卡直接丢弃。
+        if audit_card_payload(
+            c,
+            _render_single_trading_card(c, 1),
+            forbidden_codes=forbidden_codes,
+            forbidden_names=forbidden_names,
+        ):
+            continue
         by_cycle.setdefault(_safe_cycle(c.get("cycle", "")), []).append(c)
     saved = 0
     with _cards_lock:
@@ -229,50 +416,249 @@ def _save_ashare_trading_cards(cards: list[dict], cards_dir: Path) -> int:
     return saved
 
 
-def _pick_ashare_trading_cards_text(cycle: str, as_of_date: int, cards_dir: Path, max_per_side: int = 5) -> str:
-    """严格无未来函数检索归一化 A 股交易经验卡。"""
+def _to_date_int(val: Any) -> int | None:
+    """严格解析真实存在的 YYYYMMDD 日历日；0/负数/非法日期一律返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f) or f != int(f):
+            return None
+        d = int(f)
+    else:
+        text = str(val).strip().replace("-", "").replace("/", "")
+        if len(text) != 8 or not text.isdigit():
+            return None
+        d = int(text)
+    if not (19900101 <= d <= 21001231):
+        return None
+    y, m, dd = d // 10000, (d // 100) % 100, d % 100
+    if not (1990 <= y <= 2100):
+        return None
+    try:
+        dt.date(y, m, dd)
+    except ValueError:
+        return None
+    return d
+
+
+def _scale_optional_price(anonymizer: EpisodeAnonymizer, val: Any) -> Any:
+    """把真实价格换成归一化价格；0/None/非法值原样保留（0 表示"未提供"）。"""
+    if val is None or isinstance(val, bool):
+        return val
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return val
+    if not math.isfinite(f) or f <= 0.0:
+        return val
+    return round(anonymizer.scale_price(f), 2)
+
+
+_REVERSE_REASON_RE = re.compile(
+    r"(反向(?:突破|限价)单转为平仓触发\s*@\s*)([0-9]+(?:\.[0-9]+)?)"
+)
+_TARGET_REASON_RE = re.compile(
+    r"(?P<label>TP1|TP2|止损)(\s*)(?P<old>[0-9]+(?:\.[0-9]+)?)(\s*)(?:→|->)(\s*)(?P<new>[0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def _sanitize_ashare_reason(reason: Any, anonymizer: EpisodeAnonymizer) -> str:
+    """把引擎注入 reason 的真实价格前缀改成归一化价格，避免卡片泄漏绝对价位。"""
+    text = str(reason or "")
+    if not text:
+        return ""
+
+    def _reverse_sub(m: re.Match) -> str:
+        px = _scale_optional_price(anonymizer, m.group(2))
+        return f"{m.group(1)}{px:.2f}"
+
+    def _target_sub(m: re.Match) -> str:
+        old = _scale_optional_price(anonymizer, m.group("old"))
+        new = _scale_optional_price(anonymizer, m.group("new"))
+        return f"{m.group('label')}{m.group(2)}{old:.2f}{m.group(4)}→{m.group(6)}{new:.2f}"
+
+    text = _REVERSE_REASON_RE.sub(_reverse_sub, text)
+    text = _TARGET_REASON_RE.sub(_target_sub, text)
+    return text
+
+
+def _norm_decision_for_card(dec: dict, anonymizer: EpisodeAnonymizer) -> dict:
+    return {
+        "action": dec.get("action", ""),
+        "side": dec.get("side", ""),
+        "entry": _scale_optional_price(anonymizer, dec.get("entry")) or 0.0,
+        "sl": _scale_optional_price(anonymizer, dec.get("sl")) or 0.0,
+        "tp1": _scale_optional_price(anonymizer, dec.get("tp1")) or 0.0,
+        "tp2": _scale_optional_price(anonymizer, dec.get("tp2")) or 0.0,
+    }
+
+
+def _norm_reaction_for_card(reaction: Any, anonymizer: EpisodeAnonymizer) -> dict | None:
+    if not isinstance(reaction, dict) or not reaction:
+        return None
+    out = dict(reaction)
+    for key in ("next_close_change", "next_high_change", "next_low_change"):
+        val = out.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            out[key] = round(float(val) * anonymizer.scale, 4)
+    # Unix 时间戳不进卡片（时间在别处已相对化）。
+    out.pop("through", None)
+    return out
+
+
+def _norm_counterfactual_for_card(cf: Any, anonymizer: EpisodeAnonymizer) -> dict | None:
+    if not isinstance(cf, dict) or not cf:
+        return None
+    out = copy.deepcopy(cf)
+    changes = out.get("changes")
+    if isinstance(changes, dict):
+        scaled: dict[str, list] = {}
+        for field, pair in changes.items():
+            try:
+                old, new = pair
+            except (TypeError, ValueError):
+                continue
+            scaled[field] = [
+                _scale_optional_price(anonymizer, old),
+                _scale_optional_price(anonymizer, new),
+            ]
+        out["changes"] = scaled
+    return out
+
+
+def _norm_extra_for_card(extra: dict, anonymizer: EpisodeAnonymizer) -> dict:
+    out = copy.deepcopy(extra) if isinstance(extra, dict) else {}
+    for key in ("filled_at", "exit"):
+        if key in out:
+            out[key] = _scale_optional_price(anonymizer, out[key])
+    if "reaction" in out:
+        out["reaction"] = _norm_reaction_for_card(out.get("reaction"), anonymizer)
+    if "counterfactual" in out:
+        out["counterfactual"] = _norm_counterfactual_for_card(out.get("counterfactual"), anonymizer)
+    return out
+
+
+def _norm_steps_for_card(steps: list, anonymizer: EpisodeAnonymizer) -> list[dict]:
+    """给 sim.cards._after_text 用的镜像 steps：动作与成交/出场价全部归一化。"""
+    out: list[dict] = []
+    for s in steps or []:
+        if not isinstance(s, dict):
+            continue
+        rec = copy.deepcopy(s)
+        if isinstance(rec.get("decision"), dict):
+            rec["decision"] = _norm_decision_for_card(rec["decision"], anonymizer)
+        if "extra" in rec:
+            rec["extra"] = _norm_extra_for_card(rec.get("extra") or {}, anonymizer)
+        out.append(rec)
+    return out
+
+
+def _zone_text_for_card(zone: dict, close: float | None, atr: float) -> str:
+    up, lo = zone.get("upper"), zone.get("lower")
+    if not up or not lo:
+        return ""
+
+    def _rel(px: float) -> str:
+        if close is None or atr <= 0 or not math.isfinite(atr):
+            return ""
+        return f"(收盘{'上方' if px >= close else '下方'}{abs(px - close) / atr:.1f}ATR)"
+
+    return f"阻力 {up:.2f}{_rel(float(up))} 支撑 {lo:.2f}{_rel(float(lo))}"
+
+
+def _card_action_credit(card: dict) -> float | None:
+    """已知动作贡献（counterfactual delta_R / credit_R）与未知严格区分。"""
+    cf = card.get("counterfactual") or {}
+    for val in (cf.get("delta_R"), card.get("credit_R")):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return round(float(val), 8)
+    return None
+
+
+def _card_result_R(card: dict) -> float | None:
+    res = card.get("result") or {}
+    val = res.get("R")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _ashare_credit_label(card: dict) -> str:
+    credit = _card_action_credit(card)
+    if credit is None:
+        res_r = _card_result_R(card)
+        r_txt = f"{res_r:+g}R" if res_r is not None else "未知"
+        return f"旧例·动作贡献未知，整局净R={r_txt}"
+    return f"动作{'改善' if credit > 0 else '恶化' if credit < 0 else '中性'} ΔR={credit:+g}"
+
+
+def _ashare_card_score(card: dict) -> float:
+    credit = _card_action_credit(card)
+    if credit is not None:
+        return credit
+    return _card_result_R(card) or 0.0
+
+
+def _indent_text(text: str) -> str:
+    return "\n".join("  " + x for x in str(text).splitlines())
+
+
+def _pick_ashare_trading_cards_text(
+    cycle: str,
+    as_of_date: int,
+    cards_dir: Path,
+    max_per_side: int = 5,
+    *,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+) -> str:
+    """严格无未来函数检索归一化 A 股交易经验卡，渲染完整双周期结构。"""
     path = cards_dir / f"{_safe_cycle(cycle)}.jsonl"
     raw = _load_jsonl(path)
     eligible = []
     for c in raw:
+        if not isinstance(c, dict):
+            continue
         meta = c.get("meta") or {}
-        end_td = meta.get("end_trade_date")
-        if end_td is None:
+        if not isinstance(meta, dict):
+            meta = {}
+        split = c.get("split") if c.get("split") is not None else meta.get("split")
+        if split is not None and str(split) != "train":
             continue
-        if int(end_td) >= int(as_of_date):
+        # 有效可得日 = 所有已出现日期的最大值（available_at / end_trade_date / label_end）。
+        avail = _trading_card_available_at(c)
+        if avail is None:
             continue
-        if int(end_td) > int(TRAIN_END):
+        if avail >= int(as_of_date):
+            continue
+        if avail > int(TRAIN_END):
+            continue
+        # P0-2: 内容泄露审计，任何代码/名称/日期/年份泄露都不得进入提示词。
+        if audit_card_payload(
+            c,
+            _render_single_trading_card(c, 1),
+            forbidden_codes=forbidden_codes,
+            forbidden_names=forbidden_names,
+        ):
             continue
         eligible.append(c)
     if not eligible:
         return ""
 
-    def _score(card: dict) -> float:
-        cf = card.get("counterfactual") or {}
-        val = cf.get("delta_R")
-        if isinstance(val, (int, float)) and math.isfinite(val):
-            return float(val)
-        res = (card.get("result") or {}).get("R")
-        if isinstance(res, (int, float)) and math.isfinite(res):
-            return float(res)
-        return 0.0
-
-    wins = sorted((c for c in eligible if _score(c) > 0), key=_score, reverse=True)[:max_per_side]
-    losses = sorted((c for c in eligible if _score(c) <= 0), key=_score)[:max_per_side]
+    wins = sorted((c for c in eligible if _ashare_card_score(c) > 0),
+                  key=_ashare_card_score, reverse=True)[:max_per_side]
+    losses = sorted((c for c in eligible if _ashare_card_score(c) <= 0),
+                    key=_ashare_card_score)[:max_per_side]
     picked = wins + losses
-    lines = []
+
+    blocks: list[str] = []
     for i, c in enumerate(picked, 1):
-        d = c.get("decision") or {}
-        res = c.get("result") or {}
-        sc = _score(c)
-        lines.append(
-            f"[交易例{i} 周期={c.get('cycle', '')} 模拟ΔR={sc:+.3f}]\n"
-            f"  动作: {d.get('action')} {d.get('side', '')} 入场{d.get('entry')} 止损{d.get('sl')} "
-            f"tp1={d.get('tp1')} tp2={d.get('tp2')}\n"
-            f"  理由: {str(c.get('reason', ''))[:160]}\n"
-            f"  结果: {res.get('outcome', '')} 净R={res.get('R')}"
-        )
-    return "\n\n".join(lines)
+        blocks.append(_render_single_trading_card(c, i))
+    return "\n\n".join(blocks)
 
 
 def _extract_ashare_trading_cards(
@@ -284,8 +670,11 @@ def _extract_ashare_trading_cards(
     as_of_date: int,
     end_trade_date: int,
     trading_dates: list[int] | None = None,
+    split: str = "train",
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
 ) -> list[dict]:
-    """抽取归一化价格的 A 股交易经验卡（不含真实代码/名称/日期）。"""
+    """抽取归一化价格的 A 股交易经验卡（不含真实代码/名称/日期/绝对价位）。"""
     steps = ep_dict.get("steps") or []
     actionable = [
         (idx, s) for idx, s in enumerate(steps)
@@ -293,7 +682,7 @@ def _extract_ashare_trading_cards(
         and (s.get("decision") or {}).get("action") in ("place_stop", "place_limit", "modify", "cancel")
         and (s.get("extra") or {}).get("applied") is not False
     ]
-    if not actionable:
+    if not actionable or df_60m is None or df_60m.empty:
         return []
 
     df_norm = anonymizer.scale_df(df_60m, trading_dates=trading_dates)
@@ -307,51 +696,91 @@ def _extract_ashare_trading_cards(
         "net_R": round(float(ep_dict["net_R"]), 4) if ep_dict.get("net_R") is not None else None,
     }
 
+    # 随事件推进的 zone_reason（开局 + 换区间）。
+    zone_reason = str(ep_dict.get("zone_plan_reason") or "")
+    zone_reason_by_idx: dict[int, str] = {}
+    for idx, s in enumerate(steps):
+        if not isinstance(s, dict):
+            continue
+        if s.get("event") in ("init_zone", "rezone") and s.get("reason"):
+            zone_reason = str(s["reason"])
+        if isinstance(s.get("decision"), dict):
+            zone_reason_by_idx[idx] = zone_reason
+    norm_steps = _norm_steps_for_card(steps, anonymizer)
+
+    # P0: 卡片标签必须严格截断到「本局实际走过的最后一根」，绝不允许退场后的行情
+    # 把 MFE/MAE 抬成 10R 之类的未来函数证据。
+    end_bar_idx = min(
+        max(
+            (int(s["bar_index"]) for s in steps
+             if isinstance(s, dict) and s.get("bar_index") is not None),
+            default=int(ep_dict.get("start_index") or 0),
+        ),
+        len(df_60m) - 1,
+    )
+    card_labels = SLabels.compute_labels(ep_dict, df_60m, max_bar_index=end_bar_idx)
+    ep_for_after = dict(ep_dict)
+    ep_for_after["labels"] = card_labels
+    label_end_td = _to_date_int(card_labels.get("end_trade_date"))
+    card_avail = max(int(end_trade_date), label_end_td or int(end_trade_date))
+
     cards = []
-    for _, s in actionable:
+    for idx, s in actionable:
         j = int(s["bar_index"])
+        if j < 0 or j >= len(df_norm):
+            continue
         dec = s["decision"]
         extra = s.get("extra") or {}
         win = df_norm.iloc[max(0, j - hist_n + 1):j + 1]
         ref_close_ts = int(df_norm["close_time"].iloc[j]) if "close_time" in df_norm.columns else int(df_norm["time"].iloc[j]) + 3600
         d1_win = daily_closed_before(d1_norm, ref_close_ts, HIGH_CONTEXT_BARS) if not d1_norm.empty and "close_time" in d1_norm.columns else pd.DataFrame()
 
-        scaled_dec = {
-            "action": dec.get("action", ""),
-            "side": dec.get("side", ""),
-            "entry": round(anonymizer.scale_price(dec["entry"]), 2) if dec.get("entry") else 0.0,
-            "sl": round(anonymizer.scale_price(dec["sl"]), 2) if dec.get("sl") else 0.0,
-            "tp1": round(anonymizer.scale_price(dec["tp1"]), 2) if dec.get("tp1") else 0.0,
-            "tp2": round(anonymizer.scale_price(dec["tp2"]), 2) if dec.get("tp2") else 0.0,
-        }
+        scaled_dec = _norm_decision_for_card(dec, anonymizer)
         zone_raw = extra.get("zone") or {}
         zone = {}
         if zone_raw.get("upper") and zone_raw.get("lower"):
             zone = {
-                "upper": round(anonymizer.scale_price(zone_raw["upper"]), 2),
-                "lower": round(anonymizer.scale_price(zone_raw["lower"]), 2),
+                "upper": _scale_optional_price(anonymizer, zone_raw["upper"]),
+                "lower": _scale_optional_price(anonymizer, zone_raw["lower"]),
             }
+        close_norm = float(df_norm["close"].iloc[j])
+        atr_norm = 0.0
+        if "atr" in df_norm.columns and pd.notna(df_norm["atr"].iloc[j]):
+            try:
+                atr_norm = float(df_norm["atr"].iloc[j])
+            except (TypeError, ValueError):
+                atr_norm = 0.0
+
         step_cycle = _safe_cycle(str(dec.get("cycle") or ep_dict.get("cycle") or "震荡区间"))
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
             "fmt": 4,
             "credit_R": SCards.action_credit(extra),
-            "counterfactual": copy.deepcopy(extra.get("counterfactual")),
-            "reaction": copy.deepcopy(extra.get("reaction")),
+            "counterfactual": _norm_counterfactual_for_card(extra.get("counterfactual"), anonymizer),
+            "reaction": _norm_reaction_for_card(extra.get("reaction"), anonymizer),
             "bars": SCards._bars_text(win.tail(raw_n)) if not win.empty else "",
             "bars_struct": SCards.structure_text(win.iloc[:-raw_n], len(win)) if len(win) > raw_n else "",
             "h1_bars": SCards._bars_text(d1_win.tail(raw_n)) if not d1_win.empty else "",
             "h1_struct": SCards.structure_text(d1_win.iloc[:-raw_n], len(d1_win)) if len(d1_win) > raw_n else "",
             "zone": zone,
-            "reason": str(dec.get("reason", "")),
+            "zone_text": _zone_text_for_card(zone, close_norm, atr_norm),
+            "zone_reason": zone_reason_by_idx.get(idx, zone_reason),
+            "reason": _sanitize_ashare_reason(dec.get("reason", ""), anonymizer),
             "decision": scaled_dec,
+            "after": SCards._after_text(norm_steps, idx, j, ep_for_after),
             "result": result.copy(),
+            "split": split,
+            "available_at": int(card_avail),
             "meta": {
                 "episode": ep_dict["episode_id"],
                 "bar_index": j,
                 "as_of_date": int(as_of_date),
                 "end_trade_date": int(end_trade_date),
+                "available_at": int(card_avail),
+                "label_end_trade_date": label_end_td,
+                "end_bar_index": int(end_bar_idx),
+                "split": split,
                 "ashare": True,
                 "timeframe": "60m",
                 "high_timeframe": "1d",
@@ -362,43 +791,48 @@ def _extract_ashare_trading_cards(
 
 
 def _compute_forward_eval(cache: AShareCache, code: str, as_of_date: int) -> dict:
-    """计算选股后 5/10/20 个交易日股票收益、基准收益与超额收益（百分点）。"""
+    """计算选股后 5/10/20 个交易日股票收益、基准收益与超额收益（百分点）。
+
+    股票与基准必须落在完全相同的目标交易日；基准缺失时 excess 记为 None，
+    绝不用股票绝对收益冒充超额收益。
+    """
     horizons = (5, 10, 20)
-    stock_rets: dict[str, float | None] = {f"ret_{h}d": None for h in horizons}
+    stock_rets: dict[str, Any] = {}
     try:
         stock_rets = cache.get_forward_daily_returns(code, int(as_of_date), horizons)
     except Exception:
-        pass
+        stock_rets = {}
 
-    bench_rets: dict[str, float | None] = {f"ret_{h}d": None for h in horizons}
+    target_dates: dict[int, int] = {}
+    for h in horizons:
+        td = _to_date_int(stock_rets.get(f"date_{h}d"))
+        if td is not None:
+            target_dates[int(h)] = td
+
+    bench_rets: dict[int, float | None] = {int(h): None for h in horizons}
     idx_code = MAIN_INDICES[0] if MAIN_INDICES else "000001.SH"
     try:
-        idx_df = cache.get_index_window(idx_code, 99991231, n_days=10000)
-        if idx_df is not None and not idx_df.empty:
-            pos_rows = idx_df[idx_df["trade_date"].astype(int) == int(as_of_date)]
-            if not pos_rows.empty:
-                i0 = int(pos_rows.index[0])
-                closes = pd.to_numeric(idx_df["close"], errors="coerce").to_numpy(dtype=float)
-                base = closes[i0]
-                if base > 0 and math.isfinite(base):
-                    for h in horizons:
-                        if i0 + h < len(closes) and math.isfinite(closes[i0 + h]):
-                            bench_rets[f"ret_{h}d"] = float(closes[i0 + h] / base - 1.0)
+        if target_dates:
+            bench_rets.update(
+                cache.get_index_forward_returns_by_dates(idx_code, int(as_of_date), target_dates)
+            )
     except Exception:
         pass
 
     out: dict[str, Any] = {"benchmark": idx_code}
     for h in horizons:
         sr = stock_rets.get(f"ret_{h}d")
-        br = bench_rets.get(f"ret_{h}d")
-        out[f"stock_{h}d"] = round(sr * 100.0, 2) if sr is not None else None
-        out[f"bench_{h}d"] = round(br * 100.0, 2) if br is not None else None
+        br = bench_rets.get(int(h))
+        date_h = _to_date_int(stock_rets.get(f"date_{h}d"))
+        out[f"date_{h}d"] = date_h
+        out[f"stock_{h}d"] = round(float(sr) * 100.0, 2) if sr is not None else None
+        out[f"bench_{h}d"] = round(float(br) * 100.0, 2) if br is not None else None
         if sr is not None and br is not None:
-            out[f"excess_{h}d"] = round((sr - br) * 100.0, 2)
-        elif sr is not None:
-            out[f"excess_{h}d"] = round(sr * 100.0, 2)
+            out[f"excess_{h}d"] = round((float(sr) - float(br)) * 100.0, 2)
         else:
+            # 基准缺失 -> 超额未知；绝不拿股票绝对收益顶替。
             out[f"excess_{h}d"] = None
+    out["max_maturity_date"] = _to_date_int(stock_rets.get("max_maturity_date"))
     return out
 
 
@@ -588,36 +1022,85 @@ def run_ashare_episode(
     selection_cards_dir: Path = SELECTION_CARDS_DIR,
     episodes_csv: Path = EPISODES_CSV,
     summary_json: Path = SUMMARY_JSON,
-    save_cards_flag: bool = True,
+    save_cards_flag: bool | None = None,
+    status_out: dict | None = None,
 ) -> dict | None:
     """运行单局完整的 A 股「选股 -> 脱敏 -> 60m+1d 执行 -> 评估 -> 经验卡」流程。"""
+    def _stop(status: str) -> None:
+        if status_out is not None:
+            status_out["status"] = status
+
     as_of = int(as_of_date)
     pool = build_candidate_pool(cache, as_of, rng)
-    sel_store = SelectionCardStore(selection_cards_dir)
-    sel_cards = sel_store.pick_cards(pool["market_regime"], as_of, max_cards=10)
-    sel_cards_txt = sel_store.format_cards_text(sel_cards)
+    # P0-2: 候选池（含最终选中股）的真实代码/名称全部作为泄露审计黑名单。
+    forbidden_codes: list[str] = []
+    forbidden_names: list[str] = []
+    for c in list(pool.get("candidates") or []):
+        c_code = str(c.get("code") or "").strip()
+        c_name = str(c.get("name") or "").strip()
+        if c_code and c_code not in forbidden_codes:
+            forbidden_codes.append(c_code)
+        if c_name and c_name not in forbidden_names:
+            forbidden_names.append(c_name)
+    # 已知股票名也作为黑名单：旧卡里写死真实股票名同样会泄露。
+    # 代码无需全量加入——裸 6 位代码正则已是 O(text_len)，全量 3193 个
+    # 代码逐条 re.search 反而会拖慢每张卡的审计。
+    _known_codes, known_names = _load_known_stock_identities(cache)
+    audit_names = list(forbidden_names)
+    _seen_names = set(audit_names)
+    for n in known_names:
+        if n not in _seen_names:
+            _seen_names.add(n)
+            audit_names.append(n)
+    sel_store = SelectionCardStore(
+        selection_cards_dir,
+        forbidden_codes=forbidden_codes,
+        forbidden_names=audit_names,
+    )
+    sel_cards = sel_store.pick_cards(
+        pool["market_regime"], as_of, max_cards=10,
+        forbidden_codes=forbidden_codes,
+        forbidden_names=audit_names,
+    )
+    sel_cards_txt = sel_store.format_cards_text(
+        sel_cards,
+        forbidden_codes=forbidden_codes,
+        forbidden_names=audit_names,
+    )
     sel_res = selector.select(pool, sel_cards_txt)
 
     chosen_alias = str(sel_res.get("select", "skip"))
     if chosen_alias == "skip":
+        _stop("skipped")
         return None
     chosen = next((c for c in pool["candidates"] if c["alias"] == chosen_alias), None)
     if chosen is None:
+        _stop("skipped")
         return None
     chosen["selected"] = True
 
     code = chosen["code"]
     name = chosen["name"]
     sector = chosen["sector"]
+    # 选中股一定在候选池里；极端兜底再补一次，绝不漏掉最终标的。
+    if str(code or "").strip() and code not in forbidden_codes:
+        forbidden_codes.append(str(code).strip())
+    if str(name or "").strip() and name not in forbidden_names:
+        forbidden_names.append(str(name).strip())
+        if name not in _seen_names:
+            _seen_names.add(name)
+            audit_names.append(str(name).strip())
 
     # 定位前后交易日边界
     all_tds = cache.get_trading_dates(0, 99991231)
     if not all_tds:
+        _stop("data_missing")
         return None
     after_tds = [d for d in all_tds if d > as_of]
     if split == "train":
         after_tds = [d for d in after_tds if d <= TRAIN_END]
     if not after_tds:
+        _stop("data_missing")
         return None
     n_fwd_days = max(25, math.ceil(MAX_BARS / 4) + 8)
     end_date = after_tds[min(len(after_tds) - 1, n_fwd_days - 1)]
@@ -633,18 +1116,22 @@ def run_ashare_episode(
     df_60m = cache.load_60m_adjusted(code, as_of, start_date=start_date, end_date=end_date)
     df_1d = cache.load_daily_adjusted(code, as_of, start_date=daily_start, end_date=end_date)
     if df_60m is None or df_60m.empty:
+        _stop("data_missing")
         return None
 
     # 找到 as_of_date 收盘后的第一根 60m K 线作为 start_index
     after_mask = df_60m["trade_date"].astype(int) > as_of
     if not after_mask.any():
+        _stop("data_missing")
         return None
     start_index = int(np.flatnonzero(after_mask.to_numpy())[0])
     if start_index < 20 or len(df_60m) - start_index < 2:
+        _stop("data_missing")
         return None
 
     anchor_close = float(df_60m["close"].iloc[start_index - 1])
     if not math.isfinite(anchor_close) or anchor_close <= 0:
+        _stop("data_missing")
         return None
 
     anonymizer = EpisodeAnonymizer(
@@ -670,11 +1157,14 @@ def run_ashare_episode(
     sector_ctx = {
         "market_regime": sel_res.get("regime") or pool["market_regime"],
         "market_summary": pool.get("market_summary") or {},
+        "sector": sector,
+        "sector_name": sector,
         "sector_rank": sec_rank,
         "sector_total": len(ind_ranks) if ind_ranks else None,
         "sector_ret_20d": round(sec_ret_20d, 2) if sec_ret_20d is not None else None,
         "thesis": sel_res.get("thesis", ""),
     }
+    save_cards_effective = (split == "train") if save_cards_flag is None else bool(save_cards_flag)
 
     # 归一化日线用于安全投喂 AI（按当前 60m 收盘时间戳动态截断，严防未来函数）
     df_1d_norm = anonymizer.scale_df(df_1d, trading_dates=all_tds) if df_1d is not None and not df_1d.empty else pd.DataFrame()
@@ -689,9 +1179,15 @@ def run_ashare_episode(
         return daily_closed_before(df_1d_norm, ref_ct, HIGH_CONTEXT_BARS)
 
     def _card_provider(cycle: str, around_time: int | None = None) -> str:
-        return _pick_ashare_trading_cards_text(cycle, as_of, cards_dir)
+        return _pick_ashare_trading_cards_text(
+            cycle, as_of, cards_dir,
+            forbidden_codes=forbidden_codes,
+            forbidden_names=audit_names,
+        )
 
-    # 暂存并恢复 sim.config 全局配置，避免污染加密货币/外汇引擎
+    # 暂存并恢复 sim.config 全局配置，避免污染加密货币/外汇引擎。
+    # 配置是进程级全局量：覆盖期间必须持锁串行执行，否则并发局会互相看到对方的周期设置。
+    _CFG_LOCK.acquire()
     saved_cfg = {
         k: getattr(SC, k)
         for k in (
@@ -718,12 +1214,37 @@ def run_ashare_episode(
             as_of_date=as_of,
             card_provider=_card_provider,
         )
+        # 把同一锚点与完整交易日历传给提示词构造器（Dummy 直接用属性；AI 用 builder 对象）。
+        for attr, val in (("anchor_trade_date", as_of), ("trading_dates", all_tds)):
+            try:
+                setattr(inner, attr, val)
+            except Exception:
+                pass
+        prompt_builder = getattr(inner, "prompt_builder", None)
+        if prompt_builder is not None and hasattr(prompt_builder, "anchor_trade_date"):
+            try:
+                prompt_builder.anchor_trade_date = as_of
+                prompt_builder.trading_dates = all_tds
+            except Exception:
+                pass
+        # 捕获开局 plan 的 trace（decider.last_trace 之后会被 decide 覆盖）。
+        plan_trace_holder: dict[str, Any] = {}
+        original_plan = getattr(inner, "plan", None)
+        if callable(original_plan):
+            def _plan_with_trace(warmup, _orig=original_plan, _inner=inner):
+                result = _orig(warmup)
+                plan_trace_holder["trace"] = _trim_trace(getattr(_inner, "last_trace", None))
+                return result
+            try:
+                inner.plan = _plan_with_trace
+            except Exception:
+                pass
         wrapper = AnonymizedDeciderWrapper(
             inner,
             anonymizer,
             trading_dates=all_tds,
-            forbidden_codes=[code],
-            forbidden_names=[name],
+            forbidden_codes=forbidden_codes,
+            forbidden_names=forbidden_names,
         )
         costs = AShareCosts(
             buy_commission=BUY_COMMISSION_BPS,
@@ -774,11 +1295,20 @@ def run_ashare_episode(
         end_trade_date = int(df_60m["trade_date"].iloc[end_bar_idx])
 
         forward_eval = _compute_forward_eval(cache, code, as_of)
+        available_at = max(
+            int(end_trade_date),
+            _to_date_int(forward_eval.get("max_maturity_date")) or int(end_trade_date),
+        )
         # 匿名化候选池记录（给 UI 选股审计展示）
         safe_pool_candidates = [
             {
                 "alias": c["alias"],
+                # 仅保存在人类查看的存档里，绝不进入任何 LLM 提示词。
+                "code": c.get("code"),
+                "name": c.get("name"),
                 "sector": c["sector"],
+                "sector_rank": c.get("sector_rank"),
+                "sector_ret_20d": c.get("sector_ret_20d"),
                 "ret_5d": c["ret_5d"],
                 "ret_20d": c["ret_20d"],
                 "vol_ratio": c["vol_ratio"],
@@ -796,6 +1326,7 @@ def run_ashare_episode(
             "split": split,
             "as_of_date": as_of,
             "end_trade_date": end_trade_date,
+            "available_at": available_at,
             "code": code,
             "name": name,
             "alias": chosen_alias,
@@ -819,6 +1350,7 @@ def run_ashare_episode(
                 "trace": _trim_trace(sel_res.get("trace")),
             },
             "forward_eval": forward_eval,
+            "plan_trace": plan_trace_holder.get("trace"),
             "audit": audit_summary,
             "labels": {},
             "chart": _build_chart_payload(df_60m, df_1d, start_index, as_of, trading_dates=all_tds),
@@ -834,51 +1366,104 @@ def run_ashare_episode(
         ep_path.write_text(json.dumps(ep_dict, ensure_ascii=False, indent=2), encoding="utf-8")
         _append_episode_csv(ep_dict, episodes_csv)
 
-        # 保存交易经验卡与选股经验卡
-        if save_cards_flag:
+        # 保存交易经验卡与选股经验卡：只有 train + 审计通过 + 未越过训练期末尾才允许写卡。
+        can_save_cards = (
+            save_cards_effective
+            and split == "train"
+            and bool(audit_summary.get("passed"))
+            and int(end_trade_date) <= int(TRAIN_END)
+        )
+        if can_save_cards:
             t_cards = _extract_ashare_trading_cards(
                 ep_dict, df_60m, df_1d, anonymizer,
                 as_of_date=as_of, end_trade_date=end_trade_date, trading_dates=all_tds,
+                split=split,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=audit_names,
             )
-            _save_ashare_trading_cards(t_cards, cards_dir)
+            _save_ashare_trading_cards(
+                t_cards, cards_dir,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=audit_names,
+            )
 
-            sel_store.save_card({
-                "card_id": f"selcard_{episode_id}",
-                "episode_id": episode_id,
-                "regime": sel_res.get("regime") or pool["market_regime"],
-                "as_of_date": as_of,
-                "end_trade_date": end_trade_date,
-                "split": split,
-                "thesis": sel_res.get("thesis", ""),
-                "features": {
-                    "slice_tag": chosen.get("slice_tag"),
-                    "ret_5d": chosen.get("ret_5d"),
-                    "ret_20d": chosen.get("ret_20d"),
-                    "vol_ratio": chosen.get("vol_ratio"),
-                    "dist_ema20_atr": chosen.get("dist_ema20_atr"),
-                    "avg_amount_yi": chosen.get("avg_amount_yi"),
-                    "close_pos_20d": chosen.get("close_pos_20d"),
-                },
-                "forward_eval": forward_eval,
-                "excess_return_5d": forward_eval.get("excess_5d"),
-                "excess_return_20d": forward_eval.get("excess_20d"),
-                "net_R": ep_dict.get("net_R"),
-            })
+            # 选股卡额外要求未来收益已揭晓日期不超过训练期末尾。
+            if int(available_at) <= int(TRAIN_END):
+                sel_store.save_card({
+                    "card_id": f"selcard_{episode_id}",
+                    "episode_id": episode_id,
+                    "regime": sel_res.get("regime") or pool["market_regime"],
+                    "as_of_date": as_of,
+                    "end_trade_date": end_trade_date,
+                    "available_at": available_at,
+                    "split": split,
+                    "thesis": sel_res.get("thesis", ""),
+                    "features": {
+                        "sector": sector,
+                        "slice_tag": chosen.get("slice_tag"),
+                        "ret_5d": chosen.get("ret_5d"),
+                        "ret_20d": chosen.get("ret_20d"),
+                        "vol_ratio": chosen.get("vol_ratio"),
+                        "dist_ema20_atr": chosen.get("dist_ema20_atr"),
+                        "avg_amount_yi": chosen.get("avg_amount_yi"),
+                        "close_pos_20d": chosen.get("close_pos_20d"),
+                    },
+                    "forward_eval": forward_eval,
+                    "excess_return_5d": forward_eval.get("excess_5d"),
+                    "excess_return_20d": forward_eval.get("excess_20d"),
+                    "net_R": ep_dict.get("net_R"),
+                }, forbidden_codes=forbidden_codes, forbidden_names=audit_names)
 
         update_summary_json(episodes_dir, summary_json, cards_dir, selection_cards_dir)
+        if status_out is not None:
+            status_out["status"] = "completed"
         return ep_dict
     finally:
         for k, v in saved_cfg.items():
             setattr(SC, k, v)
+        _CFG_LOCK.release()
+
+
+class _AsharePromptBuilder:
+    """把统一锚点/交易日历注入 A 股提示词，同时保持 AIDecider 的签名探测可识别。"""
+
+    def __init__(self) -> None:
+        self.anchor_trade_date: int | None = None
+        self.trading_dates: list[int] | None = None
+
+    def build_plan_prompt(self, warmup: pd.DataFrame, min_gap: float = 0.0,
+                          atr: float = 0.0, extra: str = "", *,
+                          include_flow: bool = False,
+                          daily_df: pd.DataFrame | None = None,
+                          sector_ctx: dict | None = None) -> tuple[str, str]:
+        return AP.build_plan_prompt(
+            warmup, min_gap=min_gap, atr=atr, extra=extra,
+            include_flow=include_flow, daily_df=daily_df, sector_ctx=sector_ctx,
+            anchor_trade_date=self.anchor_trade_date, trading_dates=self.trading_dates,
+        )
+
+    def build_decide_prompt(self, ctx: pd.DataFrame, state_text: str, cycle: str,
+                            cards_text: str, min_tp1_pts: float = 0.0,
+                            atr: float = 0.0, extra: str = "", *,
+                            include_flow: bool = False,
+                            daily_df: pd.DataFrame | None = None,
+                            sector_ctx: dict | None = None) -> tuple[str, str]:
+        return AP.build_decide_prompt(
+            ctx, state_text, cycle, cards_text, min_tp1_pts=min_tp1_pts,
+            atr=atr, extra=extra, include_flow=include_flow,
+            daily_df=daily_df, sector_ctx=sector_ctx,
+            anchor_trade_date=self.anchor_trade_date, trading_dates=self.trading_dates,
+        )
 
 
 def _default_decider_factory(decider_type: str):
     if decider_type == "ai":
         def _factory(*, anonymizer, daily_provider, sector_ctx, as_of_date, card_provider):
+            builder = _AsharePromptBuilder()
             return AIDecider(
                 card_provider=card_provider,
                 around_time=as_of_date,
-                prompt_builder=AP,
+                prompt_builder=builder,
                 state_formatter=AP.state_to_text,
                 daily_provider=daily_provider,
                 sector_context=sector_ctx,
@@ -886,7 +1471,11 @@ def _default_decider_factory(decider_type: str):
         return _factory
 
     def _dummy_factory(*, anonymizer, daily_provider, sector_ctx, as_of_date, card_provider):
-        return AShareDummyDecider(daily_provider=daily_provider, sector_context=sector_ctx)
+        return AShareDummyDecider(
+            daily_provider=daily_provider,
+            sector_context=sector_ctx,
+            anchor_trade_date=as_of_date,
+        )
     return _dummy_factory
 
 
@@ -947,13 +1536,14 @@ def run_backtest_batch(
 
     results = []
     skipped = 0
+    data_missing = 0
+    attempts = 0
     existing_ids = set()
     if EPISODES_DIR.exists():
         existing_ids = {p.stem for p in EPISODES_DIR.glob("ashare_*.json")}
 
     try:
         seq = 1
-        attempts = 0
         max_attempts = max(episodes * 5, 20)
         while len(results) < episodes and attempts < max_attempts:
             attempts += 1
@@ -965,6 +1555,7 @@ def run_backtest_batch(
             seq += 1
 
             t0 = time.time()
+            status: dict = {}
             ep = run_ashare_episode(
                 cache,
                 as_of,
@@ -976,12 +1567,19 @@ def run_backtest_batch(
                 sync_fn=sync_fn,
                 decider_name=decider,
                 model_name=model_name,
-                save_cards_flag=(split == "train"),
+                save_cards_flag=None,
+                status_out=status,
             )
             if ep is None:
-                skipped += 1
+                if status.get("status") == "data_missing":
+                    data_missing += 1
+                else:
+                    skipped += 1
                 if progress_cb:
-                    progress_cb({"done": len(results), "target": episodes, "skipped": skipped, "status": "skip"})
+                    progress_cb({
+                        "done": len(results), "target": episodes, "skipped": skipped,
+                        "data_missing": data_missing, "status": "skip",
+                    })
                 continue
             results.append(ep)
             if progress_cb:
@@ -989,6 +1587,7 @@ def run_backtest_batch(
                     "done": len(results),
                     "target": episodes,
                     "skipped": skipped,
+                    "data_missing": data_missing,
                     "episode_id": ep_id,
                     "outcome": ep.get("outcome"),
                     "net_R": ep.get("net_R"),
@@ -1005,8 +1604,12 @@ def run_backtest_batch(
     return {
         "split": split,
         "decider": decider,
+        "attempted": attempts,
         "completed": len(results),
         "skipped": skipped,
+        "data_missing": data_missing,
+        "episodes": results,
+        "latest_episode": results[-1].get("episode_id") if results else None,
         "summary": summary,
     }
 

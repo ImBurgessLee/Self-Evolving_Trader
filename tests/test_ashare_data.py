@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import re
 import tempfile
@@ -23,6 +24,8 @@ from ashare.galaxy_data import (
     normalize_60m_timestamps,
     select_pilot_codes,
 )
+from ashare.selection_cards import SelectionCardStore
+from sim.ai_decider import AIDecider
 from sim.engine import BarDecision, EpisodeState, Order, Position, ZonePlan
 
 
@@ -363,6 +366,57 @@ class TestCache(unittest.TestCase):
         # Partial coverage -> False
         self.assertFalse(self.cache.has_60m_coverage("600000.SH", 20240102, 20240105))
 
+    def test_has_60m_coverage_requires_all_four_slots(self) -> None:
+        dates = [20240102, 20240103]
+        self.cache.upsert_calendar(dates)
+        self.cache.upsert_daily_bars(_make_daily_records("600519.SH", dates, [10.0, 10.0]))
+
+        # Day 1 has every slot; day 2 only has two -> coverage must fail.
+        partial = [
+            r for r in _make_60m_records("600519.SH", dates)
+            if not (r["trade_date"] == 20240103 and r["slot"] in ("13:00", "14:00"))
+        ]
+        self.cache.upsert_bars_60m(partial)
+        self.assertFalse(self.cache.has_60m_coverage("600519.SH", 20240102, 20240103))
+
+        # Fill the remaining two slots -> full coverage now passes.
+        self.cache.upsert_bars_60m(_make_60m_records("600519.SH", dates))
+        self.assertTrue(self.cache.has_60m_coverage("600519.SH", 20240102, 20240103))
+
+    def test_calendar_aligned_forward_returns_and_maturity_date(self) -> None:
+        dates = [20240102, 20240103, 20240104, 20240105, 20240108, 20240109, 20240110, 20240111]
+        self.cache.upsert_calendar(dates)
+        # Stock is missing 20240105 / 20240108 / 20240109 -> horizon must not shift.
+        stock_dates = [20240102, 20240103, 20240104, 20240110, 20240111]
+        stock_closes = [10.0, 10.5, 11.0, 12.0, 12.5]
+        self.cache.upsert_daily_bars(_make_daily_records("600000.SH", stock_dates, stock_closes))
+        # Benchmark also missing 20240105 -> exact-date lookup must return None (never mismatched).
+        self.cache.upsert_index_daily(
+            [
+                {"code": "000300.SH", "trade_date": d, "open": c, "high": c, "low": c,
+                 "close": c, "volume": 1e8, "amount": 1e10}
+                for d, c in zip([20240102, 20240103, 20240104, 20240110, 20240111],
+                                [100.0, 101.0, 102.0, 105.0, 106.0])
+            ]
+        )
+
+        # Calendar pos 2 = 20240104; +1 -> 20240105 (row missing), +4 -> 20240110, +5 -> 20240111.
+        fwd = self.cache.get_forward_daily_returns("600000.SH", 20240104, horizons=(1, 4, 5))
+        self.assertIsNone(fwd["ret_1d"])
+        self.assertEqual(fwd["date_1d"], 20240105)      # exact calendar target, no row -> None
+        self.assertAlmostEqual(fwd["ret_4d"], 12.0 / 11.0 - 1.0, places=8)
+        self.assertEqual(fwd["date_4d"], 20240110)
+        self.assertAlmostEqual(fwd["ret_5d"], 12.5 / 11.0 - 1.0, places=8)
+        self.assertEqual(fwd["date_5d"], 20240111)
+        self.assertEqual(fwd["max_maturity_date"], 20240111)
+
+        bench = self.cache.get_index_forward_returns_by_dates(
+            "000300.SH", 20240104, {1: 20240105, 4: 20240110, 5: 20240111},
+        )
+        self.assertIsNone(bench[1])
+        self.assertAlmostEqual(bench[4], 105.0 / 102.0 - 1.0, places=8)
+        self.assertAlmostEqual(bench[5], 106.0 / 102.0 - 1.0, places=8)
+
     def test_get_stock_daily_window_and_threads(self) -> None:
         dates = [20240101 + i for i in range(1, 26)]
         self.cache.upsert_calendar(dates)
@@ -496,13 +550,18 @@ class TestGalaxyDataOffline(unittest.TestCase):
                 bar_60m_df = pd.DataFrame(
                     [
                         {"kline_time": datetime.datetime(2025, 1, 2, 10, 30), "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "volume": 100, "amount": 1000},
+                        {"kline_time": datetime.datetime(2025, 1, 2, 11, 30), "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "volume": 100, "amount": 1000},
+                        {"kline_time": datetime.datetime(2025, 1, 2, 14, 0), "open": 10.2, "high": 10.4, "low": 10.1, "close": 10.3, "volume": 100, "amount": 1000},
                         {"kline_time": datetime.datetime(2025, 1, 2, 15, 0), "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "volume": 100, "amount": 1000},
                         {"kline_time": datetime.datetime(2025, 1, 3, 10, 30), "open": 10.2, "high": 10.4, "low": 10.1, "close": 10.3, "volume": 100, "amount": 1000},
+                        {"kline_time": datetime.datetime(2025, 1, 3, 11, 30), "open": 10.3, "high": 10.5, "low": 10.2, "close": 10.4, "volume": 100, "amount": 1000},
+                        {"kline_time": datetime.datetime(2025, 1, 3, 14, 0), "open": 10.4, "high": 10.6, "low": 10.3, "close": 10.5, "volume": 100, "amount": 1000},
                         {"kline_time": datetime.datetime(2025, 1, 3, 15, 0), "open": 10.3, "high": 10.5, "low": 10.2, "close": 10.4, "volume": 100, "amount": 1000},
                     ]
                 )
                 client._market.query_kline.return_value = {"600519.SH": bar_60m_df}
-                self.assertEqual(client.ensure_60m_bars(cache, "600519.SH", 20250102, 20250103), 4)
+                # Full 4-slot coverage per active day is now required before skipping a refetch.
+                self.assertEqual(client.ensure_60m_bars(cache, "600519.SH", 20250102, 20250103), 8)
                 client._market.query_kline.reset_mock()
                 self.assertEqual(client.ensure_60m_bars(cache, "600519.SH", 20250102, 20250103), 0)
                 client._market.query_kline.assert_not_called()
@@ -574,6 +633,39 @@ class TestAnonymizer(unittest.TestCase):
         self.assertTrue(A.audit_no_leak("日期 2025-01-02", ["600519.SH"], ["贵州茅台"]))
         self.assertTrue(A.audit_no_leak("日期 2025/1/2", ["600519.SH"], ["贵州茅台"]))
         self.assertTrue(A.audit_no_leak("日期 20250102", ["600519.SH"], ["贵州茅台"]))
+        # 任意交易所后缀代码，即使不在禁用清单里也必须被抓到。
+        self.assertTrue(A.audit_no_leak("参考 000858.SZ", [], []))
+
+    def test_audit_free_text_and_card_payload(self) -> None:
+        self.assertEqual(
+            A.audit_free_text("D-1 15:00 成交量 20250000 指标 20.15 位置 0.62"),
+            [],
+        )
+        self.assertTrue(A.audit_free_text("看好 600519 突破"))
+        self.assertTrue(A.audit_free_text("参考 000858.SZ"))
+        self.assertTrue(A.audit_free_text("类似 300750 的形态"))
+        self.assertTrue(A.audit_free_text("688981 走势"))
+        # 无禁区参数的裸 6 位数字：普通成交量不该误报。
+        self.assertEqual(A.audit_free_text("成交量 123456 手"), [])
+
+        leaky = {
+            "thesis": "类似 600519 的形态", "reason": "回踩买入",
+            "sector": "银行", "result": {"outcome": "止盈"},
+            "features": {"sector": "银行"},
+        }
+        self.assertTrue(A.audit_card_payload(leaky))
+        self.assertTrue(A.audit_card_payload(
+            {"thesis": "趋势健康", "sector": "银行", "result": {"outcome": "止盈"}},
+            "2024-05-01 复盘的交易例",
+        ))
+
+        clean = {
+            "thesis": "趋势健康", "reason": "回踩买入", "zone_reason": "前高阻力",
+            "zone_text": "阻力 104.00 支撑 96.00", "after": "第3根成交@100.0",
+            "sector": "银行", "result": {"outcome": "止盈"},
+            "features": {"sector": "银行"},
+        }
+        self.assertEqual(A.audit_card_payload(clean, "阻力 104.00 支撑 96.00"), [])
 
     def test_wrapper_clean_and_leaking(self) -> None:
         class _DummyDecider:
@@ -612,6 +704,210 @@ class TestAnonymizer(unittest.TestCase):
         summary = leak_wrap.audit_summary()
         self.assertFalse(summary["passed"])
         self.assertGreaterEqual(len(summary["violations"]), 2)
+
+    def test_pre_call_audit_blocks_outbound_llm_call(self) -> None:
+        class _LeakyPlanPrompt:
+            @staticmethod
+            def build_plan_prompt(warmup: pd.DataFrame, **kwargs):
+                return ("system: 600519.SH 突破", "user: 贵州茅台 2025-01-02 放量")
+
+        df = pd.DataFrame(
+            [{"trade_date": 20250103, "slot": "14:00", "open": 198.0, "high": 202.0,
+              "low": 196.0, "close": 200.0, "atr": 4.0, "ema20": 199.0, "volume": 5000.0}]
+        )
+        ai = AIDecider(prompt_builder=_LeakyPlanPrompt)
+        wrap = A.AnonymizedDeciderWrapper(ai, self.anon, trading_dates=[20250103])
+        self.assertIs(ai.pre_call_audit.__self__, wrap)
+        self.assertIs(ai.pre_call_audit.__func__, A.AnonymizedDeciderWrapper._pre_call_audit)
+
+        with mock.patch("sim.llm.chat") as fake_chat:
+            with self.assertRaises(A.PromptLeakError) as ctx:
+                wrap.plan(df)
+        # P0-2: audit raises BEFORE any outbound request.
+        fake_chat.assert_not_called()
+        self.assertEqual(fake_chat.call_count, 0)
+        self.assertTrue(ctx.exception.violations)
+        summary = wrap.audit_summary()
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["checks_run"], 2)  # system + user audited once
+
+
+class TestSelectionCards(unittest.TestCase):
+    def test_selection_card_available_at_blocks_2024_to_2025_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SelectionCardStore(tmp)
+
+            # A Dec-2024 trade whose 20d result only matures in Jan-2025 must never train.
+            dec_2024 = {
+                "card_id": "leak_dec2024", "regime": "震荡偏强", "split": "train",
+                "as_of_date": 20241220, "end_trade_date": 20241220,
+                "forward_eval": {"excess_10d": 1.0, "excess_20d": 2.0,
+                                 "date_5d": 20241227, "date_10d": 20250103,
+                                 "date_20d": 20250120},
+            }
+            self.assertFalse(store.save_card(dec_2024))
+            self.assertEqual(store.load_cards("震荡偏强"), [])
+
+            # Non-train cards are rejected outright.
+            self.assertFalse(store.save_card({
+                "card_id": "test_card", "regime": "震荡偏强", "split": "test",
+                "as_of_date": 20241201, "end_trade_date": 20241220,
+                "forward_eval": {"date_20d": 20241220},
+            }))
+
+            # Even a legacy card written straight to disk must be excluded by pick_cards.
+            leak = {
+                "card_id": "legacy_leak", "regime": "震荡偏强", "split": "train",
+                "end_trade_date": 20241220,
+                "forward_eval": {"excess_20d": 5.0, "date_20d": 20250120},
+            }
+            path = Path(tmp) / "震荡偏强.jsonl"
+            path.write_text(json.dumps(leak, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(store.pick_cards("震荡偏强", 20250106), [])
+
+            # A matured train card is persisted with available_at and then returned.
+            saved = store.save_card({
+                "card_id": "matured_2024", "regime": "震荡偏强", "split": "train",
+                "as_of_date": 20241101, "end_trade_date": 20241101,
+                "forward_eval": {"excess_5d": 0.5, "excess_10d": 1.5, "excess_20d": 2.5,
+                                 "date_5d": 20241108, "date_10d": 20241115,
+                                 "date_20d": 20241129},
+            })
+            self.assertIsInstance(saved, dict)
+            self.assertEqual(saved["available_at"], 20241129)
+            picked = store.pick_cards("震荡偏强", 20250106)
+            self.assertEqual([c["card_id"] for c in picked], ["matured_2024"])
+
+    def test_selection_card_store_recomputes_maturity_and_blocks_content_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SelectionCardStore(tmp)
+            regime = "震荡偏强"
+            path = Path(tmp) / f"{regime}.jsonl"
+
+            # 1) 顶层 available_at 是旧的 20241220，但 20 日结果 20250115 才揭晓：
+            #    写卡必须拒绝（超过 TRAIN_END），读卡也绝不能返回。
+            stale = {
+                "card_id": "stale_available_at", "regime": regime, "split": "train",
+                "as_of_date": 20241210, "end_trade_date": 20241220,
+                "available_at": 20241220,
+                "thesis": "趋势突破",
+                "forward_eval": {"excess_20d": 4.0, "date_20d": 20250115},
+            }
+            self.assertFalse(store.save_card(stale))
+            path.write_text(json.dumps(stale, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(store.pick_cards(regime, 20250102), [])
+
+            # 2) 旧卡有 excess_20d 却缺 date_20d：无法证明成熟 -> 写卡/读卡都拒绝。
+            legacy = {
+                "card_id": "legacy_no_date", "regime": regime, "split": "train",
+                "as_of_date": 20241101, "end_trade_date": 20241201,
+                "thesis": "动量延续",
+                "forward_eval": {"excess_20d": 3.5},
+            }
+            self.assertFalse(store.save_card(legacy))
+            path.write_text(json.dumps(legacy, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(store.pick_cards(regime, 20250102), [])
+
+            # 3) thesis 里写出任意 6 位股票代码或日历日期 -> 写卡、读卡、渲染全部拦截。
+            def _leaky(card_id: str, thesis: str) -> dict:
+                return {
+                    "card_id": card_id, "regime": regime, "split": "train",
+                    "as_of_date": 20241101, "end_trade_date": 20241201,
+                    "thesis": thesis,
+                    "forward_eval": {"excess_20d": 3.0, "date_20d": 20241201},
+                }
+
+            leak_code = _leaky("leak_code", "看好 600519 突破")
+            leak_date = _leaky("leak_date", "2024-05-01 复盘")
+            self.assertFalse(store.save_card(leak_code))
+            self.assertFalse(store.save_card(leak_date))
+            path.write_text(
+                json.dumps(leak_code, ensure_ascii=False) + "\n"
+                + json.dumps(leak_date, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(store.pick_cards(regime, 20250102), [])
+            self.assertEqual(store.format_cards_text([leak_code, leak_date]), "")
+
+            # 4) 真正成熟且干净的卡仍然可用。
+            good = {
+                "card_id": "good_card", "regime": regime, "split": "train",
+                "as_of_date": 20241101, "end_trade_date": 20241201,
+                "thesis": "趋势健康且靠近均线",
+                "forward_eval": {"excess_20d": 2.0, "date_20d": 20241201},
+            }
+            self.assertIsInstance(store.save_card(good), dict)
+            picked = store.pick_cards(regime, 20250102)
+            self.assertEqual([c["card_id"] for c in picked], ["good_card"])
+            txt = store.format_cards_text(picked)
+            self.assertIn("趋势健康且靠近均线", txt)
+            self.assertEqual(A.audit_no_leak(txt, [], []), [])
+
+
+class TestRound3StrictDatesAndAnonymizer(unittest.TestCase):
+    """Round-3 Codex findings: strict calendar dates + BSE/bar-volume audits."""
+
+    def test_strict_calendar_parser_rejects_invalid_dates(self) -> None:
+        from ashare.backtest import _to_date_int, _trading_card_available_at
+
+        for bad in (
+            0, -1, 20240230, 99999999, True, False, None,
+            19900100, 21010101, "0", "20240230", "", float("nan"),
+            float("inf"),
+        ):
+            self.assertIsNone(_to_date_int(bad), msg=f"{bad!r} must be rejected")
+        self.assertEqual(_to_date_int(20240102), 20240102)
+        self.assertEqual(_to_date_int(20240102.0), 20240102)
+        self.assertEqual(_to_date_int("2024-01-02"), 20240102)
+        self.assertEqual(_to_date_int("20240102"), 20240102)
+
+        legacy_mfe = {
+            "card_id": "legacy_mfe", "cycle": "上涨通道", "split": "train",
+            "meta": {"split": "train", "available_at": 20240110,
+                     "end_trade_date": 20240110},
+            "after": "第3根成交@100.00，最大浮盈7.276R",
+        }
+        # Missing label_end_trade_date -> cannot prove MFE/MAE stopped at exit.
+        self.assertIsNone(_trading_card_available_at(legacy_mfe))
+        # Invalid calendar label end -> same fail-closed result.
+        legacy_mfe["meta"]["label_end_trade_date"] = 20240230
+        self.assertIsNone(_trading_card_available_at(legacy_mfe))
+        # Any non-empty malformed raw date field also poisons the card.
+        legacy_mfe["meta"]["label_end_trade_date"] = 20240115
+        legacy_mfe["available_at"] = "0"
+        self.assertIsNone(_trading_card_available_at(legacy_mfe))
+        del legacy_mfe["available_at"]
+        self.assertEqual(_trading_card_available_at(legacy_mfe), 20240115)
+
+    def test_bse_and_chinese_adjacent_codes_are_audited(self) -> None:
+        for text in ("920002", "830799", "920002.BJ突破", "430047", "688981"):
+            self.assertTrue(A.audit_free_text(text), msg=text)
+        self.assertTrue(A.audit_free_text("看好920002突破"))
+        # Exchange suffix followed directly by CJK must still be caught.
+        self.assertTrue(A.audit_no_leak("920002.BJ突破"))
+
+    def test_card_payload_ignores_raw_bar_volumes_but_catches_narrative(self) -> None:
+        card = {
+            "thesis": "趋势健康",
+            "reason": "突破回踩买入",
+            "bars": "100.00,101.00,99.00,100.50,100.10,600519",
+            "h1_bars": "50.00,51.00,49.00,50.50,50.10,600519",
+        }
+        rendered = (
+            "60m 最近1根(开,高,低,收,ema20,量): " + card["bars"] + "\n"
+            "1d大周期 最近1根(开,高,低,收,ema20,量): " + card["h1_bars"] + "\n"
+            "当时的想法: 突破回踩买入"
+        )
+        self.assertEqual(
+            A.audit_card_payload(card, rendered, forbidden_codes=["600519.SH"]),
+            [],
+        )
+        leaky = dict(card, reason="看好 600519 突破")
+        self.assertTrue(A.audit_card_payload(
+            leaky,
+            rendered.replace("突破回踩买入", "看好 600519 突破"),
+            forbidden_codes=["600519.SH"],
+        ))
 
 
 if __name__ == "__main__":

@@ -56,6 +56,8 @@
     "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
   }[c]));
   const isNum = v => v !== null && v !== undefined && !isNaN(Number(v)) && isFinite(Number(v));
+  const isFiniteInt = v => v !== null && v !== undefined && v !== ""
+    && isNum(v) && Number.isInteger(Number(v));
   const fx = (v, d = 2) => isNum(v) ? Number(v).toFixed(d) : "—";
   const fxs = (v, d = 2) => {
     if (!isNum(v)) return "—";
@@ -94,6 +96,8 @@
     colorScheme: localStorage.getItem("ashare_color_scheme") === "intl" ? "intl" : "cn",
     priceMode: localStorage.getItem("ashare_price_mode") === "norm" ? "norm" : "real",
     subMode: localStorage.getItem("ashare_sub_mode") === "vol" ? "vol" : "1d",
+    // P2-1：60m 图"逐步因果"(严格截断) vs "全路径复盘"(未来遮罩)
+    chartMode: localStorage.getItem("ashare_chart_mode") === "full" ? "full" : "causal",
     activeTab: "selection",
     auditSubTab: "trading",
     episodes: [],
@@ -110,6 +114,10 @@
     latestJobEpisode: null,
     rawBarsAreNorm: false,
   };
+
+  // P2-2：单调递增的异步序号，防止旧请求覆盖新的选择。
+  let loadEpSeq = 0;
+  let loadListSeq = 0;
 
   /* ---------------- Toast ---------------- */
   let toastTimer = null;
@@ -224,6 +232,12 @@
     const badge = $("chartScaleBadge");
     badge.textContent = isNorm ? "100 AI脱敏基准" : "¥ 真实股价";
     badge.classList.toggle("norm", isNorm);
+  }
+
+  function syncViewModeUI() {
+    document.querySelectorAll("#viewModeGroup .seg-btn").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.view === state.chartMode);
+    });
   }
 
   /* ---------------- 图表初始化 ---------------- */
@@ -352,6 +366,58 @@
     return steps[Math.max(0, Math.min(state.stepIdx, steps.length - 1))];
   }
 
+  /* ---------------- 真实回放结构契约 (P1-14) ----------------
+     引擎把动作后的执行状态、反事实、行情反馈与 Prompt 轨迹都写在 steps[].extra 里，
+     前端统一通过这些 helper 读取，避免再猜同义顶层字段。 */
+  function stepExtra(s) {
+    return s?.extra || {};
+  }
+
+  // T+1 锁仓：优先显式布尔 → 次选步骤顶层布尔 → 最后用 entry_trade_date 直接推算。
+  function stepT1Locked(s, bar) {
+    const extra = stepExtra(s);
+    if (typeof extra.t1_locked === "boolean") return extra.t1_locked;
+    if (typeof s?.t1_locked === "boolean") return s.t1_locked;
+    const entryTradeDate = s?.position?.entry_trade_date;
+    const barTradeDate = bar?.trade_date;
+    if (isFiniteInt(entryTradeDate) && isFiniteInt(barTradeDate)) {
+      return Number(barTradeDate) <= Number(entryTradeDate);
+    }
+    return false;
+  }
+
+  function stepCounterfactual(s) {
+    return stepExtra(s).counterfactual || s?.counterfactual || null;
+  }
+
+  function stepReaction(s) {
+    return stepExtra(s).reaction || s?.next_reaction || s?.reaction || null;
+  }
+
+  function stepTrace(s) {
+    return stepExtra(s).trace || s?.trace || null;
+  }
+
+  function isFullPathMode() {
+    return state.chartMode === "full";
+  }
+
+  // P1-14 因果闭环：只有"全路径"或已走到末步，才允许展示事后结局/反事实/路径标签。
+  function isAtFinalStep() {
+    const steps = getSteps();
+    return steps.length > 0 && state.stepIdx >= steps.length - 1;
+  }
+
+  function revealPostHoc() {
+    return isFullPathMode() || isAtFinalStep();
+  }
+
+  // 与后端 _trim_trace(max_sys=4000) 对齐：>=3990 或结尾 "..." 视为已截断预览。
+  function isTruncatedTrace(text) {
+    if (typeof text !== "string") return false;
+    return text.length >= 3990 || /\.\.\.\s*$/.test(text);
+  }
+
   function stepBarIndex(step) {
     const bars = getBars60m();
     if (!bars.length) return 0;
@@ -416,14 +482,15 @@
     return { upper, lower, atr, cycle };
   }
 
-  function stepPositionState(step) {
+  function stepPositionState(step, allowPostHocLabelEntry = false) {
     const pos = step?.position || step?.pos || {};
-    const order = step?.pending_order || step?.order || {};
+    const order = step?.pending || step?.pending_order || step?.order || {};
     const labels = state.episode?.meta?.labels || {};
+    const labelEntry = allowPostHocLabelEntry && isNum(labels.entry) ? Number(labels.entry) : null;
     const entry = isNum(pos.entry) ? Number(pos.entry)
       : (isNum(step?.entry) ? Number(step.entry)
-      : (isNum(order.price) ? Number(order.price)
-      : (isNum(labels.entry) ? Number(labels.entry) : null)));
+      : (isNum(order.entry) ? Number(order.entry)
+      : (isNum(order.price) ? Number(order.price) : labelEntry)));
     const sl = isNum(pos.sl) ? Number(pos.sl)
       : (isNum(step?.sl) ? Number(step.sl)
       : (isNum(order.sl) ? Number(order.sl) : null));
@@ -476,6 +543,11 @@
     const curBarIdx = stepBarIndex(curStep);
     const curBar = bars60[curBarIdx] || bars60[bars60.length - 1];
     const curCloseT = Number(curBar?.close_t ?? curBar?.t ?? Infinity);
+    // P2-1：逐步因果模式下先截断，再交给 Lightweight Charts。
+    // 未来棒一旦进入 setData，就会污染 y 轴缩放、十字光标与肉眼观察。
+    const fullPath = isFullPathMode();
+    const visibleCount = fullPath ? bars60.length : Math.max(0, Math.min(curBarIdx + 1, bars60.length));
+    const barsView = bars60.slice(0, visibleCount);
     const meta = ep.meta || {};
     const p = palette();
 
@@ -485,8 +557,8 @@
       meta.sector || "",
     ].filter(Boolean).join(" · ") || ep.episode_id;
 
-    // 60m 主图数据（全部K线 + 未来遮罩在Canvas绘制）
-    const candleData = bars60.map(b => ({
+    // 60m 主图数据：全路径=全部K线+Canvas未来遮罩；逐步因果=严格 i <= curBarIdx
+    const candleData = barsView.map(b => ({
       time: Number(b.t),
       open: scalePrice(b.o),
       high: scalePrice(b.h),
@@ -494,7 +566,7 @@
       close: scalePrice(b.c),
     })).filter(b => isNum(b.time) && isNum(b.close));
 
-    const emaData = bars60
+    const emaData = barsView
       .filter(b => isNum(b.t) && isNum(b.ema20))
       .map(b => ({ time: Number(b.t), value: scalePrice(b.ema20) }));
 
@@ -509,8 +581,8 @@
 
     // Markers：涨跌停 + 关键步骤动作
     const markers = [];
-    for (let i = 0; i < bars60.length; i++) {
-      const b = bars60[i];
+    for (let i = 0; i < barsView.length; i++) {
+      const b = barsView[i];
       if (!isNum(b.t)) continue;
       if (isLimitUpBar(b)) {
         markers.push({ time: Number(b.t), position: "aboveBar", color: p.up, shape: "circle", text: "涨停" });
@@ -522,6 +594,9 @@
     for (let k = 0; k < steps.length; k++) {
       const s = steps[k];
       const bi = stepBarIndex(s);
+      // P1-14：逐步因果模式下，同一根 K 线上的后续步骤（如 filled 之后的 auto_exit）
+      // 也必须等用户步进到它才出现，否则等于提前泄露未来事件。
+      if (!fullPath && (k > state.stepIdx || bi > curBarIdx)) continue;
       const t = barTimeAt(bars60, bi);
       if (!t) continue;
       const evs = extractEvents(s);
@@ -545,7 +620,7 @@
 
     // 价位虚线：Entry / SL / TP1 / TP2
     clearPriceLines();
-    const posState = stepPositionState(curStep);
+    const posState = stepPositionState(curStep, fullPath);
     const addLine = (rawPrice, title, color, style = LW.LineStyle.Dashed) => {
       const pr = scalePrice(rawPrice);
       if (!isNum(pr)) return;
@@ -590,7 +665,7 @@
       $("subSafeChip").textContent = `当前步 #${curBarIdx + 1} / ${bars60.length}`;
       subCandle.setData([]);
       subEma.setData([]);
-      subVol.setData(bars60.filter(b => isNum(b.t)).map((b, idx) => {
+      subVol.setData(barsView.filter(b => isNum(b.t)).map((b, idx) => {
         const up = Number(b.c) >= Number(b.o);
         const dim = idx > curBarIdx ? 0.2 : 0.65;
         const rgb = (up ? p.up : p.down);
@@ -609,7 +684,7 @@
     }
 
     $("chartStepMeta").textContent = curBar
-      ? `K线 ${curBarIdx + 1}/${bars60.length} · ${curBar.rel_label || ""} · ${fmtDate(curBar.trade_date)}`
+      ? `K线 ${curBarIdx + 1}/${bars60.length} · ${curBar.rel_label || ""} · ${fmtDate(curBar.trade_date)} · ${fullPath ? "全路径" : "逐步因果"}`
       : "—";
 
     requestAnimationFrame(drawOverlays);
@@ -679,7 +754,7 @@
     // 2. 未来K线暗化遮罩 + 当前决策分隔线
     const curT = barTimeAt(bars60, curBarIdx);
     const curX = curT !== null ? mainChart.timeScale().timeToCoordinate(curT) : null;
-    if (curX !== null && curBarIdx < bars60.length - 1) {
+    if (isFullPathMode() && curX !== null && curBarIdx < bars60.length - 1) {
       const rightEdge = rect.width - 56;
       if (curX < rightEdge) {
         ctx.fillStyle = "rgba(3, 6, 12, 0.50)";
@@ -699,12 +774,15 @@
     }
 
     // 3. 关键事件竖线
+    const fullPath = isFullPathMode();
     const steps = getSteps();
     for (let k = 0; k < steps.length; k++) {
       const s = steps[k];
       const act = stepAction(s).toLowerCase();
       if (!["place_limit", "place_stop", "cancel", "filled", "tp1_partial", "auto_exit", "close"].includes(act)) continue;
       const bi = stepBarIndex(s);
+      // P1-14：逐步因果模式下，同棒/未来事件竖线在用户走到该步之前绝不渲染。
+      if (!fullPath && (k > state.stepIdx || bi > curBarIdx)) continue;
       const t = barTimeAt(bars60, bi);
       const x = t !== null ? mainChart.timeScale().timeToCoordinate(t) : null;
       if (x === null || x < 0 || x > rect.width - 56) continue;
@@ -846,6 +924,8 @@
     }).join("");
 
     const fwdCls = v => isNum(v) ? (Number(v) >= 0 ? "up" : "down") : "";
+    // P1-14：逐步因果模式下，未到末步不得泄漏事后 5/10/20 日收益验证。
+    const showPostHoc = revealPostHoc();
     box.innerHTML = `
       <div class="card">
         <div class="card-title">
@@ -872,6 +952,7 @@
 
       <div class="card">
         <div class="card-title"><span>事后验证收益 (Forward Eval)</span></div>
+        ${showPostHoc ? `
         <div class="kv-grid kv-grid-3">
           <div class="kv"><span class="kv-k">5日收益</span><span class="kv-v ${fwdCls(fwd.ret_5d ?? fwd.stock_5d)}">${pct(fwd.ret_5d ?? fwd.stock_5d)}</span></div>
           <div class="kv"><span class="kv-k">10日收益</span><span class="kv-v ${fwdCls(fwd.ret_10d ?? fwd.stock_10d)}">${pct(fwd.ret_10d ?? fwd.stock_10d)}</span></div>
@@ -880,6 +961,7 @@
           <div class="kv"><span class="kv-k">20日超额</span><span class="kv-v ${fwdCls(fwd.excess_20d)}">${pct(fwd.excess_20d)}</span></div>
           <div class="kv"><span class="kv-k">脱敏代码</span><span class="kv-v">${esc(meta.alias || sel.selected_alias || "—")}</span></div>
         </div>
+        ` : `<div class="hint-empty" style="padding:10px;">逐步因果模式下已隐藏事后 5/10/20 日收益验证（切换全路径或走到末步查看）</div>`}
       </div>
 
       <div class="card">
@@ -913,15 +995,24 @@
     const bi = stepBarIndex(s);
     const bar = bars[bi] || {};
 
-    const tPlusOneLocked = Boolean(s.t1_locked ?? s.position?.t1_locked ?? false);
+    const tPlusOneLocked = stepT1Locked(s, bar);
     const limitUp = isLimitUpBar(bar, s);
     const limitDown = isLimitDownBar(bar, s);
     const phase = s.phase || s.stage || (state.stepIdx === 0 ? "开局定区" : "逐棒推演");
     const cyc = zone.cycle || ep.cycle || "—";
     const cycColor = CYCLE_COLOR[cyc] || "#5eead4";
     const reason = s.reason || s.decision?.reason || ep.zone_plan_reason || "暂无决策理由。";
-    const cfDelta = s.counterfactual_delta_R ?? s.delta_R ?? s.cf_R ?? null;
-    const nextReaction = s.next_reaction || s.reaction || s.after || "";
+    const cf = stepCounterfactual(s) || {};
+    const cfDelta = cf.delta_R ?? s.counterfactual_delta_R ?? s.delta_R ?? s.cf_R ?? null;
+    const cfAction = cf.action_R ?? null;
+    const cfHold = cf.hold_R ?? null;
+    const cfTiming = cf.timing_delta_R ?? null;
+    const cfBars = isNum(cf.bars) ? Number(cf.bars) : null;
+    const reaction = stepReaction(s);
+    const reactionTxt = typeof reaction === "string" ? reaction : (s.after || "");
+    const reactCls = v => isNum(v) ? (Number(v) >= 0 ? "txt-up" : "txt-down") : "";
+    // P1-14：逐步因果模式下，未走到末步前不得展示事后反事实与下一棒反馈。
+    const showPostHoc = revealPostHoc();
 
     box.innerHTML = `
       <div class="card">
@@ -963,12 +1054,33 @@
       </div>
 
       <div class="card">
-        <div class="card-title"><span>反事实评估与下棒反馈</span></div>
-        <div class="kv-grid">
-          <div class="kv"><span class="kv-k">反事实 ΔR</span><span class="kv-v ${isNum(cfDelta) ? (Number(cfDelta) >= 0 ? "up" : "down") : ""}">${fxs(cfDelta, 3)}R</span></div>
-          <div class="kv"><span class="kv-k">下棒状态</span><span class="kv-v">${esc(typeof nextReaction === "string" ? (nextReaction || "—") : "见下方详情")}</span></div>
+        <div class="card-title">
+          <span>反事实评估 (动作 vs 不动)</span>
+          ${showPostHoc ? `<span class="mono">${cfBars !== null ? `${cfBars} 根窗口` : (cf && Object.keys(cf).length ? "" : "本步无记录")}</span>` : ""}
         </div>
-        ${nextReaction && typeof nextReaction === "object" ? `<pre class="prompt-pre">${esc(JSON.stringify(nextReaction, null, 2))}</pre>` : ""}
+        ${showPostHoc ? `
+        <div class="kv-grid kv-grid-3">
+          <div class="kv"><span class="kv-k">反事实 ΔR</span><span class="kv-v ${isNum(cfDelta) ? (Number(cfDelta) >= 0 ? "up" : "down") : ""}">${fxs(cfDelta, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">动作分支 action_R</span><span class="kv-v ${isNum(cfAction) ? (Number(cfAction) >= 0 ? "up" : "down") : ""}">${fxs(cfAction, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">不动分支 hold_R</span><span class="kv-v ${isNum(cfHold) ? (Number(cfHold) >= 0 ? "up" : "down") : ""}">${fxs(cfHold, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">时机差 timing_ΔR</span><span class="kv-v ${isNum(cfTiming) ? (Number(cfTiming) >= 0 ? "up" : "down") : ""}">${fxs(cfTiming, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">延迟入场 delayed_R</span><span class="kv-v">${fxs(cf.delayed_R, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">动作调整 changes</span><span class="kv-v">${cf.changes && typeof cf.changes === "object" ? esc(JSON.stringify(cf.changes)) : "—"}</span></div>
+        </div>
+        ` : `<div class="hint-empty" style="padding:10px;">逐步因果模式下已隐藏事后反事实与下一棒反馈（切换全路径或走到末步查看）</div>`}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>下一棒行情反馈 (reaction)</span></div>
+        ${showPostHoc ? `
+        <div class="kv-grid kv-grid-3">
+          <div class="kv"><span class="kv-k">下一棒收盘变化</span><span class="kv-v ${reactCls(reaction?.next_close_change)}">${fmtDelta(reaction?.next_close_change, 3)}</span></div>
+          <div class="kv"><span class="kv-k">下一棒最高变化</span><span class="kv-v ${reactCls(reaction?.next_high_change)}">${fmtDelta(reaction?.next_high_change, 3)}</span></div>
+          <div class="kv"><span class="kv-k">下一棒最低变化</span><span class="kv-v ${reactCls(reaction?.next_low_change)}">${fmtDelta(reaction?.next_low_change, 3)}</span></div>
+        </div>
+        ${reactionTxt ? `<div class="reason-box" style="font-size:11.5px;">${esc(reactionTxt)}</div>` : ""}
+        ${reaction && typeof reaction === "object" ? `<pre class="prompt-pre">${esc(JSON.stringify(reaction, null, 2))}</pre>` : ""}
+        ` : `<div class="hint-empty" style="padding:10px;">逐步因果模式下已隐藏事后反事实与下一棒反馈（切换全路径或走到末步查看）</div>`}
       </div>
     `;
   }
@@ -985,15 +1097,22 @@
     const bars = getBars60m();
     const bi = stepBarIndex(s);
     const bar = bars[bi] || {};
-    const posState = stepPositionState(s);
+    const fullPath = isFullPathMode();
+    // P1-14：逐步因果模式下，未到末步不得展示整局结局、R 拆分与 Triple-Barrier 事后标签。
+    const showPostHoc = revealPostHoc();
+    const posState = stepPositionState(s, fullPath);
     const labels = ep.meta?.labels || {};
     const costBreakdown = ep.meta?.cost_breakdown || s.cost_breakdown || null;
 
     const curPrice = s.close ?? bar.c ?? null;
-    const entryPrice = posState.entry ?? labels.entry ?? null;
-    const entryDate = posState.pos?.entry_trade_date || posState.pos?.entry_date || s.entry_date || ep.real_time_start || "";
+    // P2-1：逐步因果模式下，成交前绝不回退到事后 labels.entry。
+    const entryPrice = posState.entry ?? (fullPath && isNum(labels.entry) ? Number(labels.entry) : null);
+    // P1-14：逐步因果模式下不得回退到 real_time_start（那是整局起点，会伪装成入场日）。
+    const entryDate = showPostHoc
+      ? (posState.pos?.entry_trade_date || posState.pos?.entry_date || s.entry_date || ep.real_time_start || "")
+      : (posState.pos?.entry_trade_date || posState.pos?.entry_date || "");
     const curDate = s.trade_date || bar.trade_date || "";
-    const t1Locked = Boolean(s.t1_locked ?? (posState.pos?.entry_trade_date && bar.trade_date && Number(bar.trade_date) <= Number(posState.pos.entry_trade_date)));
+    const t1Locked = stepT1Locked(s, bar);
 
     const netR = isNum(ep.net_R) ? Number(ep.net_R) : (isNum(ep.result_R) ? Number(ep.result_R) : null);
     const grossR = isNum(ep.gross_R) ? Number(ep.gross_R) : null;
@@ -1020,10 +1139,10 @@
     box.innerHTML = `
       <div class="net-hero">
         <div>
-          <div class="lbl">整局净收益 (Net R)</div>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;">结局：${esc(ep.outcome || "—")}</div>
+          <div class="lbl">${showPostHoc ? "整局净收益 (Net R)" : "整局净收益 (逐步因果推演中)"}</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;">${showPostHoc ? `结局：${esc(ep.outcome || "—")}` : "结局：推演中（切换全路径或走到末步查看结局）"}</div>
         </div>
-        <div class="val ${netR !== null ? (netR >= 0 ? "up" : "down") : ""}">${netR !== null ? `${fxs(netR, 3)}R` : "—"}</div>
+        <div class="val ${showPostHoc && netR !== null ? (netR >= 0 ? "up" : "down") : ""}">${showPostHoc && netR !== null ? `${fxs(netR, 3)}R` : "—"}</div>
       </div>
 
       <div class="card">
@@ -1044,9 +1163,9 @@
       <div class="card">
         <div class="card-title"><span>收益与 A 股交易成本拆分</span><span class="mono">${costBps !== null ? `${costBps.toFixed(1)} bps` : ""}</span></div>
         <div class="kv-grid kv-grid-3">
-          <div class="kv"><span class="kv-k">毛收益 Gross R</span><span class="kv-v ${grossR !== null ? (grossR >= 0 ? "up" : "down") : ""}">${fxs(grossR, 3)}R</span></div>
-          <div class="kv"><span class="kv-k">摩擦成本 Cost R</span><span class="kv-v">${costR !== null ? `-${Math.abs(costR).toFixed(3)}R` : "—"}</span></div>
-          <div class="kv"><span class="kv-k">净收益 Net R</span><span class="kv-v ${netR !== null ? (netR >= 0 ? "up" : "down") : ""}">${fxs(netR, 3)}R</span></div>
+          <div class="kv"><span class="kv-k">毛收益 Gross R</span><span class="kv-v ${showPostHoc && grossR !== null ? (grossR >= 0 ? "up" : "down") : ""}">${showPostHoc ? `${fxs(grossR, 3)}R` : "—"}</span></div>
+          <div class="kv"><span class="kv-k">摩擦成本 Cost R</span><span class="kv-v">${showPostHoc && costR !== null ? `-${Math.abs(costR).toFixed(3)}R` : "—"}</span></div>
+          <div class="kv"><span class="kv-k">净收益 Net R</span><span class="kv-v ${showPostHoc && netR !== null ? (netR >= 0 ? "up" : "down") : ""}">${showPostHoc ? `${fxs(netR, 3)}R` : "—"}</span></div>
         </div>
         <div style="margin-top:4px;padding:6px 8px;border-radius:7px;background:rgba(5,9,16,0.55);border:1px solid var(--border);">
           ${costRows}
@@ -1055,6 +1174,7 @@
 
       <div class="card">
         <div class="card-title"><span>Triple-Barrier 与路径极值</span></div>
+        ${showPostHoc ? `
         <div class="kv-grid kv-grid-3">
           <div class="kv"><span class="kv-k">TB 标签</span><span class="kv-v">${esc(labels.tb_label ?? "—")}</span></div>
           <div class="kv"><span class="kv-k">TB 触发棒</span><span class="kv-v">${labels.tb_bar ?? "—"}</span></div>
@@ -1063,6 +1183,7 @@
           <div class="kv"><span class="kv-k">MAE (最大浮亏)</span><span class="kv-v txt-down">${fxs(labels.mae_R, 3)}R</span></div>
           <div class="kv"><span class="kv-k">MFE 棒 / 风险</span><span class="kv-v">${labels.mfe_bar ?? "—"} / ${fmtDelta(labels.risk)}</span></div>
         </div>
+        ` : `<div class="hint-empty" style="padding:10px;">逐步因果模式下已隐藏事后路径标签（切换全路径或走到末步查看）</div>`}
       </div>
     `;
   }
@@ -1076,12 +1197,18 @@
       return;
     }
     const bars = getBars60m();
-    box.innerHTML = `<div class="tl-list">${steps.map((s, idx) => {
+    const fullPath = isFullPathMode();
+    // P1-14：逐步因果模式只显示已走过的步骤，未到末步不得暴露未来时间线。
+    const visibleSteps = fullPath ? steps : steps.slice(0, Math.min(steps.length, state.stepIdx + 1));
+    const footer = !fullPath && visibleSteps.length < steps.length
+      ? `<div class="hint-empty" style="padding:10px;margin-top:8px;">逐步因果模式：已隐藏后续 ${steps.length - visibleSteps.length} 步（切换全路径查看完整时间线）</div>`
+      : "";
+    box.innerHTML = `<div class="tl-list">${visibleSteps.map((s, idx) => {
       const act = stepAction(s);
       const bi = stepBarIndex(s);
       const bar = bars[bi] || {};
       const active = idx === state.stepIdx;
-      const t1 = Boolean(s.t1_locked ?? s.position?.t1_locked ?? false);
+      const t1 = stepT1Locked(s, bar);
       const reason = String(s.reason || s.decision?.reason || "").slice(0, 48);
       return `
         <button type="button" class="tl-item ${active ? "active" : ""}" data-step="${idx}">
@@ -1099,7 +1226,7 @@
           ${reason ? `<div class="tl-bot">${esc(reason)}</div>` : ""}
         </button>
       `;
-    }).join("")}</div>`;
+    }).join("")}${footer}</div>`;
 
     box.querySelectorAll(".tl-item").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -1176,12 +1303,20 @@
 
       const list = (d.cards || []).map(c => {
         if (sub === "trading") {
-          const r = c.net_R ?? c.result_R ?? c.credit_R ?? c.result?.R ?? c.r;
+          // 动作ΔR = 本步动作相对"不动"的净差；整局净R = 这局最终结算。
+          const actR = isNum(c.credit_R) ? Number(c.credit_R)
+            : (isNum(c.counterfactual?.delta_R) ? Number(c.counterfactual.delta_R) : null);
+          const netR = isNum(c.result?.net_R) ? Number(c.result.net_R)
+            : (isNum(c.result?.R) ? Number(c.result.R)
+            : (isNum(c.net_R) ? Number(c.net_R) : null));
+          const actCls = actR !== null ? (actR >= 0 ? "up" : "down") : "";
+          const netCls = netR !== null ? (netR >= 0 ? "up" : "down") : "";
           return `
             <div class="exp-card">
               <div class="exp-head">
                 <span class="badge purple">${esc(c.cycle || d.group || "交易卡")}</span>
-                <span class="badge ${isNum(r) ? (Number(r) >= 0 ? "up" : "down") : ""}">${isNum(r) ? `${fxs(r, 2)}R` : "—"}</span>
+                <span class="badge ${actCls}">动作ΔR ${actR !== null ? `${fxs(actR, 2)}R` : "—"}</span>
+                <span class="badge ${netCls}">整局净R ${netR !== null ? `${fxs(netR, 2)}R` : "—"}</span>
               </div>
               <div style="font-size:11px;color:var(--muted);">${esc(c.outcome || "")} · ${esc(c.decision?.action || c.action || "")}</div>
               <div class="exp-body">${esc(c.reason || c.zone_reason || c.summary || JSON.stringify(c).slice(0, 260))}</div>
@@ -1189,12 +1324,25 @@
             </div>
           `;
         } else {
-          const e10 = c.excess_10d ?? c.forward_eval?.excess_10d;
+          const e20 = isNum(c.excess_20d) ? Number(c.excess_20d)
+            : (isNum(c.forward_eval?.excess_20d) ? Number(c.forward_eval.excess_20d) : null);
+          const e10 = isNum(c.excess_10d) ? Number(c.excess_10d)
+            : (isNum(c.forward_eval?.excess_10d) ? Number(c.forward_eval.excess_10d) : null);
+          const sector = c.sector || c.selected_sector || c.features?.sector || c.features?.slice_tag || "—";
+          const netR = isNum(c.net_R) ? Number(c.net_R)
+            : (isNum(c.result?.net_R) ? Number(c.result.net_R)
+            : (isNum(c.result?.R) ? Number(c.result.R) : null));
+          const cls = v => isNum(v) ? (Number(v) >= 0 ? "txt-up" : "txt-down") : "";
           return `
             <div class="exp-card">
               <div class="exp-head">
                 <span class="badge info">${esc(c.market_regime || c.regime || d.group || "选股卡")}</span>
-                <span class="badge ${isNum(e10) ? (Number(e10) >= 0 ? "up" : "down") : ""}">10d超额 ${pct(e10)}</span>
+                <span class="mono" style="font-size:10px;color:var(--muted);">板块 ${esc(sector)}</span>
+              </div>
+              <div class="kv-grid kv-grid-3">
+                <div class="kv"><span class="kv-k">20日超额</span><span class="kv-v ${cls(e20)}">${pct(e20)}</span></div>
+                <div class="kv"><span class="kv-k">10日超额</span><span class="kv-v ${cls(e10)}">${pct(e10)}</span></div>
+                <div class="kv"><span class="kv-k">整局净R</span><span class="kv-v ${cls(netR)}">${netR !== null ? `${fxs(netR, 3)}R` : "—"}</span></div>
               </div>
               <div style="font-size:11px;color:var(--muted);">${fmtDate(c.as_of_date)} · ${esc(c.selected_alias || c.alias || "")}</div>
               <div class="exp-body">${esc(c.thesis || c.lesson || c.summary || JSON.stringify(c).slice(0, 260))}</div>
@@ -1230,34 +1378,81 @@
     const passed = audit.passed === true;
     const failed = audit.passed === false;
     const viols = Array.isArray(audit.violations) ? audit.violations : [];
-    const s = getCurrentStep() || {};
-    const trace = s.prompt_trace || s.trace || s.llm_trace || {};
-    const sysTxt = trace.system || s.system_prompt || ep.meta?.selection?.system_prompt || "本步未记录 system prompt。";
-    const userTxt = trace.user || s.user_prompt || ep.meta?.selection?.user_prompt || "本步未记录 user prompt。";
-    const rawOut = trace.raw_output || s.raw_output || trace.response || "本步未记录 raw_output（Dummy 模式下无大模型原始文本）。";
+    // 三阶段 Prompt 轨迹：选股(select) / 开局定区(plan) / 当前步骤决策(decide)
+    const selectTrace = ep.meta?.selection?.trace || null;
+    const planTrace = ep.meta?.plan_trace || null;
+    const steps = getSteps();
+    const curIdx = steps.length ? Math.max(0, Math.min(state.stepIdx, steps.length - 1)) : -1;
+    let decideIdx = curIdx;
+    let decideTrace = curIdx >= 0 ? stepTrace(steps[curIdx]) : null;
+    // P1-14：逐步因果模式下只能向前回溯，绝不能搜索未来的 step 轨迹。
+    const fullPath = isFullPathMode();
+    if (!decideTrace) {
+      // 回退到最近的、真正记录了 trace 的步骤，避免翻到 hold 步就整页空白。
+      for (let d = 1; d < steps.length && !decideTrace; d++) {
+        const prev = curIdx - d;
+        const next = curIdx + d;
+        if (prev >= 0 && stepTrace(steps[prev])) {
+          decideIdx = prev;
+          decideTrace = stepTrace(steps[prev]);
+        } else if (fullPath && next < steps.length && stepTrace(steps[next])) {
+          decideIdx = next;
+          decideTrace = stepTrace(steps[next]);
+        }
+      }
+    }
+
+    const truncBadge = txt => isTruncatedTrace(txt)
+      ? `<span class="badge warn">(已截断预览)</span>`
+      : "";
+    const promptBlock = (label, txt, emptyMsg) => {
+      if (!txt) return `<div style="color:var(--muted);font-size:11px;margin-top:4px;">${esc(emptyMsg)}</div>`;
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:10.5px;color:var(--muted);">
+          <span>${esc(label)} · ${String(txt).length} 字</span>${truncBadge(txt)}
+        </div>
+        <pre class="prompt-pre">${highlightLeaks(txt)}</pre>
+      `;
+    };
+    const stageCard = (title, stageKey, trace, emptyMsg, open) => {
+      const t = trace && typeof trace === "object" ? trace : null;
+      const body = t
+        ? `
+          ${promptBlock("System Prompt", t.system || "", "本阶段未记录 system prompt。")}
+          ${promptBlock("User Prompt", t.user || "", "本阶段未记录 user prompt。")}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:10.5px;color:var(--muted);">
+            <span>Raw Output · ${String(t.raw_output || t.response || "").length} 字</span>
+            ${truncBadge(t.raw_output || t.response || "")}
+          </div>
+          <pre class="prompt-pre">${esc(t.raw_output || t.response || "本阶段未记录 raw_output（Dummy 模式下无大模型原始文本）。")}</pre>
+        `
+        : `<div class="hint-empty" style="padding:14px 10px;">${esc(emptyMsg)}</div>`;
+      return `
+        <div class="card">
+          <details ${open ? "open" : ""}>
+            <summary class="card-title" style="cursor:pointer;">
+              <span>${esc(title)}</span>
+              <span class="badge ${t ? "ok" : ""}">${stageKey} · ${t ? "已记录" : "缺失"}</span>
+            </summary>
+            ${body}
+          </details>
+        </div>
+      `;
+    };
 
     box.innerHTML = `
       <div class="audit-banner ${passed ? "pass" : (failed ? "fail" : "")}">
         <div>
           <strong style="font-size:13px;">${passed ? "防泄露审计通过 · 零泄露 ✓" : (failed ? "审计发现疑似泄露风险！" : "未执行自动化审计")}</strong>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;">检查项数：${audit.checks_run ?? "—"} · 违规数：${viols.length}</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;">检查项数：${audit.checks_run ?? "—"} · 违规数：${viols.length} · 轨迹阶段：select / plan / decide</div>
         </div>
         <span class="badge ${passed ? "ok" : (failed ? "up" : "")}">${passed ? "PASS" : (failed ? "FAIL" : "N/A")}</span>
       </div>
       ${viols.length ? `<ul class="viol-list">${viols.map(v => `<li>${esc(v)}</li>`).join("")}</ul>` : ""}
 
-      <div class="card">
-        <div class="card-title"><span>System Prompt（敏感词标红）</span><span class="mono">步骤 #${state.stepIdx + 1}</span></div>
-        <pre class="prompt-pre">${highlightLeaks(sysTxt)}</pre>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>User Prompt（敏感词标红）</span></div>
-        <pre class="prompt-pre">${highlightLeaks(userTxt)}</pre>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>Raw Output（模型原始输出）</span></div>
-        <pre class="prompt-pre">${esc(rawOut)}</pre>
-      </div>
+      ${stageCard("选股阶段 (select)", "select", selectTrace, "本局未记录选股 Prompt 轨迹。", false)}
+      ${stageCard("开局定区 (plan)", "plan", planTrace, "本局未记录开局 plan Prompt 轨迹（旧版回放或 Dummy 模式）。", false)}
+      ${stageCard(`当前步骤决策 (decide) · #${decideIdx >= 0 ? decideIdx + 1 : "—"}${decideIdx !== curIdx ? ` → 已回退至 #${decideIdx + 1}` : ""}`, "decide", decideTrace, !fullPath && !decideTrace ? "当前及之前步骤尚未触发模型决策轨迹（逐步因果模式下不读取未来步骤）。" : "本步未记录 decide Prompt 轨迹（Dummy 模式或旧版回放）。", true)}
     `;
   }
 
@@ -1321,10 +1516,13 @@
   }
 
   async function loadEpisodes(selectId = "") {
+    const seq = ++loadListSeq;
     try {
       const res = await fetch(`/api/ashare/episodes?split=${encodeURIComponent(state.split)}`, { cache: "no-store" });
       if (!res.ok) return;
       const d = await res.json();
+      // P2-2：慢请求晚到不得覆盖更快的新选择。
+      if (seq !== loadListSeq) return;
       state.episodes = d.episodes || [];
       const sel = $("episodeSelect");
       if (!state.episodes.length) {
@@ -1347,27 +1545,30 @@
       sel.value = target;
       await loadEpisodeDetail(target);
     } catch (e) {
-      showToast(`加载回放列表失败: ${e}`);
+      if (seq === loadListSeq) showToast(`加载回放列表失败: ${e}`);
     }
   }
 
   async function loadEpisodeDetail(episodeId) {
     if (!episodeId) return;
+    const seq = ++loadEpSeq;
     stopPlay();
     try {
       const res = await fetch(`/api/ashare/episodes/${encodeURIComponent(episodeId)}`, { cache: "no-store" });
+      if (seq !== loadEpSeq) return;
       if (!res.ok) {
         showToast(`无法加载回放局 ${episodeId} (HTTP ${res.status})`);
         return;
       }
       const data = await res.json();
+      if (seq !== loadEpSeq) return;
       state.episode = data;
       state.rawBarsAreNorm = detectRawNorm(data);
       state.stepIdx = 0;
       renderAll();
       mainChart.timeScale().fitContent();
     } catch (e) {
-      showToast(`读取回放局失败: ${e}`);
+      if (seq === loadEpSeq) showToast(`读取回放局失败: ${e}`);
     }
   }
 
@@ -1551,6 +1752,22 @@
       });
     });
 
+    // P2-1：60m 逐步因果 vs 全路径复盘
+    document.querySelectorAll("#viewModeGroup .seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.view === "full" ? "full" : "causal";
+        if (state.chartMode === mode) return;
+        state.chartMode = mode;
+        localStorage.setItem("ashare_chart_mode", mode);
+        syncViewModeUI();
+        renderAll();
+        try { mainChart.timeScale().fitContent(); } catch (_) {}
+        showToast(mode === "full"
+          ? "已切换为全路径复盘（未来K线仅暗化，可拖看）"
+          : "已切换为逐步因果（当前步之后的K线/EMA/成交量已从数据源截断）");
+      });
+    });
+
     // 侧边栏 Tab
     document.querySelectorAll(".tab-btn").forEach(btn => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -1615,6 +1832,7 @@
     document.querySelectorAll("#subModeGroup .seg-btn").forEach(b => {
       b.classList.toggle("active", b.dataset.sub === state.subMode);
     });
+    syncViewModeUI();
     bindEvents();
     updateScaleUI();
     loadOverview();

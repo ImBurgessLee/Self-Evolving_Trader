@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -123,10 +124,54 @@ def _rel_labels_60m(df: pd.DataFrame) -> list[str]:
     return [f"B{i - n + 1}" for i in range(n)]
 
 
-def _rel_labels_1d(df: pd.DataFrame) -> list[str]:
-    """日线相对标签 D-k .. D0（绝不含真实 YYYYMMDD）。"""
+_DAY_LABEL_RE = re.compile(r"^(D[+-]?\d+)")
+
+
+def _strip_day_slot(label: Any) -> str:
+    """把 'D+2 15:00 跳空+1.2%' 压成 'D+2'：日线只保留相对交易日，不带时段。"""
+    if label is None or (isinstance(label, float) and pd.isna(label)):
+        return ""
+    text = str(label).strip()
+    m = _DAY_LABEL_RE.match(text)
+    if m:
+        return m.group(1)
+    return text.split()[0] if text else ""
+
+
+def _rel_labels_1d(
+    df: pd.DataFrame,
+    *,
+    anchor_trade_date: int | None = None,
+    trading_dates: list[int] | None = None,
+) -> list[str]:
+    """日线相对标签，始终与 60m 用同一个 anchor_trade_date。
+
+    优先使用 anonymizer.scale_df 已写好的 rel_label（其中已按锚点算好 D-k/D0/D+k），
+    去掉时段后只留 D 标签；没有 rel_label 时用 trade_date + anchor 现算；
+    两者都没有才退回"窗口内 D-(n-1)..D0"的旧口径。
+    """
     n = len(df)
-    return [f"D{i - n + 1}" for i in range(n)]
+    fallback = [f"D{i - n + 1}" for i in range(n)]
+    if n == 0:
+        return []
+
+    if anchor_trade_date is not None and "trade_date" in df.columns and df["trade_date"].notna().any():
+        try:
+            labels = format_relative_labels(df, int(anchor_trade_date), trading_dates=trading_dates)
+            out = [_strip_day_slot(x) for x in labels]
+            if len(out) == n and any(out):
+                return [lbl or fallback[i] for i, lbl in enumerate(out)]
+        except Exception:
+            pass
+
+    if "rel_label" in df.columns and df["rel_label"].notna().any():
+        out: list[str] = []
+        for i, val in enumerate(df["rel_label"].tolist()):
+            lbl = _strip_day_slot(val)
+            out.append(lbl or fallback[i])
+        return out
+
+    return fallback
 
 
 def bars_to_text_60m(df: pd.DataFrame, last_n: int | None = None) -> str:
@@ -178,11 +223,22 @@ def bars_to_text_60m(df: pd.DataFrame, last_n: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def bars_to_text_1d(daily_df: pd.DataFrame | None, last_n: int | None = None) -> str:
+def bars_to_text_1d(
+    daily_df: pd.DataFrame | None,
+    last_n: int | None = None,
+    *,
+    anchor_trade_date: int | None = None,
+    trading_dates: list[int] | None = None,
+) -> str:
+    """日线文本：D 标签与 60m 共用同一 anchor，最新已收盘日可以是 D0 之后的 D+k。"""
     if daily_df is None or len(daily_df) == 0:
         return ""
     seg = daily_df.tail(last_n or HIGH_CONTEXT_BARS).reset_index(drop=True)
-    labels = _rel_labels_1d(seg)
+    labels = _rel_labels_1d(
+        seg,
+        anchor_trade_date=anchor_trade_date,
+        trading_dates=trading_dates,
+    )
     has_ema = "ema20" in seg.columns
     vcol = _vol_col(seg)
     head = "日 开 高 低 收" + (" ema20" if has_ema else "") + (" 量" if vcol else "")
@@ -203,6 +259,20 @@ def sector_context_text(sector_ctx: dict | None) -> str:
     if not sector_ctx:
         return ""
     parts = []
+    sector_name = sector_ctx.get("sector_name") or sector_ctx.get("sector")
+    if sector_name:
+        parts.append(f"所属行业(申万一级): {sector_name}")
+    if sector_ctx.get("sector_rank") is not None:
+        total = sector_ctx.get("sector_total")
+        rk = f"{sector_ctx['sector_rank']}/{total}" if total else str(sector_ctx["sector_rank"])
+        parts.append(f"所属行业排名(申万一级): 第{rk}名")
+    if sector_ctx.get("sector_ret_20d") is not None:
+        try:
+            ret_val = float(sector_ctx["sector_ret_20d"])
+            if math.isfinite(ret_val):
+                parts.append(f"所属行业20日涨跌: {ret_val:+.1f}%")
+        except (TypeError, ValueError):
+            pass
     if sector_ctx.get("market_regime"):
         parts.append(f"市场环境: {sector_ctx['market_regime']}")
     if sector_ctx.get("market_summary"):
@@ -213,13 +283,6 @@ def sector_context_text(sector_ctx: dict | None) -> str:
                 parts.append(f"大盘特征: {kv}")
         elif isinstance(ms, str):
             parts.append(f"大盘特征: {ms}")
-    if sector_ctx.get("sector_rank") is not None:
-        total = sector_ctx.get("sector_total")
-        rk = f"{sector_ctx['sector_rank']}/{total}" if total else str(sector_ctx["sector_rank"])
-        extra = ""
-        if sector_ctx.get("sector_ret_20d") is not None:
-            extra = f" (20日相对强度 {float(sector_ctx['sector_ret_20d']):+.1f}%)"
-        parts.append(f"所属板块排名: 第{rk}名{extra}")
     if sector_ctx.get("thesis"):
         parts.append(f"选股逻辑摘要: {sector_ctx['thesis']}")
     return "\n".join(parts)
@@ -228,12 +291,19 @@ def sector_context_text(sector_ctx: dict | None) -> str:
 PLAN_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师。标的代码、名称与真实日历日期已全部隐藏，价格已做等比归一化缩放。
 
 核心市场规则（必须严守）：
-1. 仅做多（Long-Only）：A 股主板现货不允许做空开仓。
-2. T+1 交收：当日买入筹码锁定，次一交易日方可卖出止损/止盈。
-3. ±10% 涨跌停与停牌：一字涨停无法买入，一字跌停无法卖出。
-4. 隔夜跳空：每日 15:00 至次日 09:30 有隔夜风险，开盘跳空按真实开盘价成交。
-5. 非对称成本：买入有佣金+过户费+滑点，卖出额外加收印花税，因此不适合频繁剥头皮。
+1. 仅做多（Long-Only）：A 股主板现货不允许做空开仓。下跌周期空仓观望或直接跳过，不做任何空头动作。
+2. T+1 交收：当日买入筹码锁定，次一交易日方可卖出止损/止盈；不存在当日止损出逃。
+3. ±10% 涨跌停与停牌：一字涨停无法买入，一字跌停无法卖出，止损可能被连续锁定到更差位置。
+4. 隔夜跳空：每日 15:00 至次日 09:30 有隔夜风险，跳空按真实开盘价成交，可能直接越过止损。
+5. 非对称成本：买入有佣金+过户费+滑点，卖出额外加收印花税，卖单整体成本明显高于买单，不适合频繁剥头皮。
 6. 双周期：大周期为已收盘日线（1d），主图为 60m（每日 4 根：10:30 / 11:30 / 14:00 / 15:00）。
+
+行情表读法：
+- ema20 是 20 根指数移动平均线，只用该根及之前已收盘的收盘价递推计算（因果计算，无未来函数）；
+  它只是动态参考，直线趋势线与水平结构位通常更可靠。
+- 量 只用于同一标的与前后几根做相对放量/缩量比较，不同股票、不同单位不要比绝对值。
+- 1d 与 60m 共用同一相对日期锚点：D0 是选股基准日，D+k / D-k 是其后/前第 k 个交易日；
+  60m 的标签还带时段。已收盘日线可能已经走到 D+1、D+2，不代表偷看未来。
 
 你的任务：
 先结合已收盘日线（1d）和市场/板块背景判断大方向，再观察 60m 结构与 20EMA，
@@ -241,10 +311,16 @@ PLAN_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师。�
 并给出上下两个关键价格（上方阻力 upper、下方支撑 lower）。
 
 重要要求：
-- upper 与 lower 的间距至少达到 {MIN_TP1_ATR} 个 ATR。
-- 若当前为窄幅铁丝网（barbwire）、方向混乱、日线与 60m 强烈空头压制无买点、或连续一字涨跌停失真，
-  不要硬画区间，请把 skip 设为 5~50（快进跳过这么多根 60m K线后再重判）。
-- 有清晰结构、值得等待做多机会时，skip 填 0。
+- upper 与 lower 的间距至少达到 {MIN_TP1_ATR} 个 ATR。窄区间容纳不了一次合格的 TP1，
+  不要为了凑单把区间画窄。
+- 若当前为窄幅铁丝网（barbwire）：价格贴着走平的 20EMA 来回缠绕、连续小实体与十字星、
+  K 线边界高度重叠、上下沿几乎分不开；或方向混乱、日线与 60m 强烈空头压制无买点、
+  连续一字涨跌停导致价格失真 —— 不要硬画交易区间，把 skip 设为 5~50
+  （快进跳过这么多根 60m K线后再重判）。此时 upper 与 lower 可填 0
+  （与程序独立 skip 分支一致，不会因为缺价位被打回）。
+- 有清晰结构、值得等待做多机会时，skip 填 0，并给出真实可用的 upper/lower。
+
+下面的资料和例子都只是参考，不是规则，按你对这段行情的判断来。
 
 只输出一个 JSON，不要任何别的文字：
 {"cycle":"五选一","upper":上方价(数字),"lower":下方价(数字),"skip":0或要跳过的根数,"reason":"一两句说清1d方向、60m结构、是否跳过及原因"}
@@ -256,23 +332,78 @@ DECIDE_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师，
 核心市场规则（必须严守）：
 1. 仅做多（Long-Only）：空仓时只能挂买单（side="buy"），禁止做空开仓（place_stop/place_limit 的 side="sell" 仅允许在已持多单且未处于 T+1 锁仓时作为反向平仓触发单）。
 2. T+1 交收：买入当天（显示“T+1锁仓中”）禁止一切卖出（止损、TP1、TP2、反向平仓均延后至次一交易日）。
-3. ±10% 涨跌停与停牌：一字涨停买不进，挂单价不得高于涨停价；一字跌停卖不出，止损将被迫顺延。
-4. 隔夜跳空：尾盘（15:00）开仓将立刻暴露在次日 09:30 隔夜跳空风险下，须格外严格评估日线共振与信号棒强度。
-5. 非对称交易成本：卖出叠加印花税，禁止剥头皮和窄止盈频繁进出。
+3. ±10% 涨跌停与停牌：一字涨停买不进，挂单价不得高于涨停价；一字跌停卖不出，止损将被迫顺延到开板后更差价格。
+4. 隔夜跳空：15:00 尾盘新单从次日开盘开始参与撮合，并立刻暴露在 09:30 隔夜跳空风险下；盘中已有挂单若当日成交，则按当日规则成交并进入 T+1 锁仓。两者要分开评估。
+5. 非对称交易成本：卖出叠加单边印花税与佣金、滑点，禁止剥头皮和窄止盈频繁进出。
 6. 双周期：已收盘日线（1d）定大方向，60m 主图（10:30 / 11:30 / 14:00 / 15:00）找右侧入场。
+
+行情表读法：
+- ema20 是 20 根指数移动平均线，只用该根及之前已收盘的收盘价递推计算（因果计算，无未来函数）；它只是动态参考，
+  直线的趋势线、通道线与水平结构位通常更可靠。
+- 量 只用于同一标的与前后几根做相对放量/缩量比较，不同股票、不同单位不要比绝对值。
+- 1d 与 60m 共用同一相对日期锚点：D0 是选股基准日，D+k / D-k 是其后/前第 k 个交易日；已收盘日线可能已经
+  走到 D+1、D+2，不代表偷看未来。
+- 先看 1d 的背景（多头/空头/震荡），再看 60m 这根 K 线扮演什么角色；同一根 K 线在不同背景里含义完全不同。
 
 可选动作（action）：
 - hold：本根不动（下跌趋势、信号棒差、尾盘无共振、T+1 锁仓观望时优先 hold）。
-- place_stop：挂突破单（趋势周期中右侧顺势追突破信号棒高点，最推荐）。
-- place_limit：挂限价单（仅限边界清晰且防守有效的震荡区间下沿/强支撑低吸，并在 reason 中说明理由；趋势下跌严禁接飞刀）。
+- place_stop：挂突破单（价格突破某价才成交，趋势周期右侧确认的首选）。
+- place_limit：挂限价单（价格回到某价才成交；仅限边界清晰且防守有效的震荡区间下沿/强支撑低吸，并在 reason 中说明理由）。
 - cancel：撤掉当前挂单。
 - modify：仅持仓时可用，只能将尚未触发的 TP1/TP2 向更高盈利价延伸，不可移动止损。
 
-开仓与风控规则：
-- 空仓开多必须给 entry、sl、tp1、tp2（tp1<=tp2），sl < entry < tp1，tp1 距入场至少 {MIN_TP1_ATR} 个 ATR。
-- 程序会把 tp1 的盈亏比锁在 [1.0, 1.5]，请按 K 线结构位置设定（止损放在波段低点/信号棒之外，TP1/TP2 放在前高、日线阻力或测量目标）。
-- TP1 已平半仓且日线结构未破坏时，默认 hold 扛原止损去博 TP2，禁止挂贴近现价的反向限价单微利逃跑。
-- 每根都须重新给出当前看到的上方阻力 upper 与下方支撑 lower（间距 >= {MIN_TP1_ATR} 个 ATR）。
+新开仓订单类型偏好（仅针对空仓开新单；持仓期间的反向平仓触发单不受此限）：
+- 趋势周期（极速上涨、上涨通道）：优先用突破单 place_stop，等价格突破信号棒高点或关键结构确认再右侧成交；
+  尽量少用逆势限价单，不要为了拿更好价格或照搬资料里的“回调/均线挂限价”而接飞刀，没有清晰突破信号宁可 hold。
+- 震荡区间：区间内部不追突破，也不追区间上沿。只有当边界清晰、支撑防守有效且不易被跌破时，
+  才在区间下沿用限价单接多。若出现以下任一情况：边界被反复测试、价格贴边蓄力不回落、
+  高低点单边挤压逼近边界、强趋势棒饱满收在边界且缺少长影线拒绝、日线强空头顺推该边界，
+  则严禁挂限价单，改为 hold，或等真突破出现跟随/回踩确认后再用突破单 place_stop 顺势做多。
+- 破例（趋势里用限价单，或震荡里挂限价单）必须在 reason 里说明理由：为何不用突破单、为何判断边界不易被突破。
+
+明确出场机制与 T+1 / 反向单语义：
+- 你不能主动市价平仓。有持仓时，出场只能靠止盈（tp1/tp2）、止损、反向平仓触发单或到时间自动出场。
+- 成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
+- T+1 锁仓期间禁止挂反向卖出平仓单（系统会拒绝）。只有在已解锁（次一交易日起）持有买单时，
+  才可挂反向 sell 触发单：该单仅平仓、不开空，可以 cancel 撤销或重新挂单改价。
+- 持仓期间给出反向挂单会被系统转为当前持仓的反向平仓触发单：价格触及即平仓结束本局，不会反手开新仓。
+- 多单目标必须高于该目标当前价，TP1 不得比 TP2 更远；TP1 平半仓后只能延伸 TP2。
+
+完整持仓管理纪律（严控反向平仓、延伸 TP2 与反复挂撤）：
+- 严禁用反向平仓单变相“拉近止盈”或“微利保本”。
+- TP1 已平半仓且日线（1d）大周期结构未破坏时，默认 hold 扛原止损去博 TP2，容忍 60m 的正常两腿回调
+  和短时跌破 EMA20，不要被小级别噪声洗出去。
+- 禁止在回踩第一道均线或小阻力位挂微利反向限价平仓单（价格重回均线顺势一侧往往是趋势恢复的起点，
+  不是离场点）。真需要防守离场，必须等日线结构真正破坏或关键波段低点失守，
+  并优先使用跌破关键结构的反向突破单（place_stop），而不是贴着现价的限价单。
+- 收紧 modify 延伸 TP2 的时机：只有价格顺势推进、接近原 TP2 且动能强劲时，才允许向下一个真实可达的
+  结构位延伸 TP2；价格处于回调阶段或跌破 EMA20 期间，禁止盲目把 TP2 拉远。
+- 减少反复挂撤：不要因为单根十字星、小停顿或小背离就匆忙挂平仓单、下一两根又推翻撤单；
+  没有明确的趋势结构破坏信号时优先 hold。
+
+止损止盈结构分层定位（按 K 线结构，不要剥头皮）：
+- 止损放在“结构位”：信号棒另一侧、最近摆动高/低点之外、或关键支撑阻力之外，给正常波动与隔夜跳空留空间；
+  不要把止损贴着入场价放成剥头皮单。
+- TP1 尽量往远挑：优先选前一个摆动高点、测量移动目标或区间对侧，让这一单吃到一段像样的行情；
+  在允许的盈亏比范围内靠近上限，而不是下限。TP1 距入场至少 {MIN_TP1_ATR} 个 ATR 是硬底线。
+- 趋势周期（极速上涨/上涨通道）的 TP2 放远端大目标：更远的摆动高点、测量目标、前高或日线阻力，
+  让顺势单吃到一大段；TP1 平半仓后，剩半仓靠的就是 TP2。
+- 震荡区间的 TP2 收在区间对侧上沿附近，不要幻想无限趋势。
+- 程序会把 TP1 的盈亏比锁在 [1.0, 1.5]，你不用自己卡；但止损与目标必须落在你判断的结构位上。
+
+开仓规则（仅 place_stop / place_limit）：
+1. 空仓开多必须给 entry、sl、tp1、tp2 四个价，且 sl < entry < tp1 <= tp2。
+2. tp1 距入场至少 {MIN_TP1_ATR} 个 ATR；不够程序会打回让你重挑更远的结构目标。
+3. 只允许 side="buy" 开仓；sell 仅在已解锁持多时作为反向平仓触发单。
+
+每根都要重判支撑阻力：
+- 每一根都重新给出当前看到的上方阻力 upper 与下方支撑 lower；不要照搬开局或上一根。
+- 价格突破原阻力就把 upper 上移，跌破原支撑就把 lower 下移；只更新页面参考，不动已有挂单或持仓。
+- upper 与 lower 的间距至少要 {MIN_TP1_ATR} 个 ATR（太窄不会被采用，会保持上一根）。
+
+自进化元指令：
+下面的资料和历史案例都只是参考，不是规则。在 reason 里写清楚你参考了什么（哪条原则、哪个相似案例），
+或者为什么没参考（背景不符、信号棒太差、方程不成立等）。不要编造 A 股胜率数字。
 
 只输出一个 JSON，不要任何别的文字：
 {"action":"五选一","side":"buy或sell(空仓开仓只能buy)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前五类周期之一","reason":"说明1d共振、时段/T+1/隔夜风险、止损止盈与支撑阻力结构位"}
@@ -289,7 +420,9 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
                       atr: float = 0.0, extra: str = "", *,
                       include_flow: bool = False,
                       daily_df: pd.DataFrame | None = None,
-                      sector_ctx: dict | None = None) -> tuple[str, str]:
+                      sector_ctx: dict | None = None,
+                      anchor_trade_date: int | None = None,
+                      trading_dates: list[int] | None = None) -> tuple[str, str]:
     min_atr = _min_tp1_atr()
     system = (
         PLAN_SYSTEM_ASHARE.replace("{MIN_TP1_ATR}", f"{min_atr:g}")
@@ -306,9 +439,16 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
     sec_txt = sector_context_text(sector_ctx)
     if sec_txt:
         parts.append("【匿名大势与板块强弱背景】\n" + sec_txt)
-    d_txt = bars_to_text_1d(daily_df, HIGH_CONTEXT_BARS)
+    d_txt = bars_to_text_1d(
+        daily_df, HIGH_CONTEXT_BARS,
+        anchor_trade_date=anchor_trade_date,
+        trading_dates=trading_dates,
+    )
     if d_txt:
-        parts.append("【大周期 1d（已收盘，定大方向；D0=最新已收盘日）】\n" + d_txt)
+        parts.append(
+            "【大周期 1d（已收盘，定大方向；与 60m 共用 D0 锚点：D0=选股基准日，"
+            "D+k/D-k=其后/前第 k 个交易日；日线可能已到 D+1、D+2）】\n" + d_txt
+        )
     if extra:
         parts.append("【补充上下文】\n" + extra)
     # 最新 60m K 线固定放在最底部
@@ -324,7 +464,9 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         atr: float = 0.0, extra: str = "", *,
                         include_flow: bool = False,
                         daily_df: pd.DataFrame | None = None,
-                        sector_ctx: dict | None = None) -> tuple[str, str]:
+                        sector_ctx: dict | None = None,
+                        anchor_trade_date: int | None = None,
+                        trading_dates: list[int] | None = None) -> tuple[str, str]:
     min_atr = _min_tp1_atr()
     system = (
         DECIDE_SYSTEM_ASHARE.replace("{MIN_TP1_ATR}", f"{min_atr:g}")
@@ -339,15 +481,23 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
         )
     if cards_text:
         parts.append(
-            "【历史交易经验卡（按动作相对不动的模拟净差评估，仅供参考，不保证重现）】\n"
+            "【历史交易案例：按动作相对不动的模拟净差评估，不把整局盈亏归给单步。"
+            "旧例或未平仓动作贡献未知；各步净差不可相加，也不保证重现。】\n"
             + cards_text
         )
     sec_txt = sector_context_text(sector_ctx)
     if sec_txt:
         parts.append("【匿名大势与板块强弱背景】\n" + sec_txt)
-    d_txt = bars_to_text_1d(daily_df, HIGH_CONTEXT_BARS)
+    d_txt = bars_to_text_1d(
+        daily_df, HIGH_CONTEXT_BARS,
+        anchor_trade_date=anchor_trade_date,
+        trading_dates=trading_dates,
+    )
     if d_txt:
-        parts.append("【大周期 1d（已收盘，定大方向；D0=最新已收盘日）】\n" + d_txt)
+        parts.append(
+            "【大周期 1d（已收盘，定大方向；与 60m 共用 D0 锚点：D0=选股基准日，"
+            "D+k/D-k=其后/前第 k 个交易日；日线可能已到 D+1、D+2）】\n" + d_txt
+        )
     parts.append("【当前持仓/挂单与 T+1 状态】\n" + state_text)
     if extra:
         parts.append("【补充上下文】\n" + extra)
@@ -388,10 +538,28 @@ def state_to_text(state, current_trade_date: int | None = None) -> str:
     return "空仓，无挂单（仅可挂 buy 买单或 hold 观望）。"
 
 
-SELECT_SYSTEM_ASHARE = """你是 A 股主板量化选股分析师。所有候选股票的代码、名称和真实日历日期均已严格匿名化，只提供匿名代号（如 S01..S20）和相对量化特征。
+SELECT_SYSTEM_ASHARE = """你是 A 股主板量化选股分析师。所有候选股票的代码、名称和真实日历日期均已严格匿名化，只提供匿名代号（如 S01..S20）和相对量化特征。行业列给的是申万一级行业真实名称（不是股票名称，也不含代码）。
 
 你的任务：
-在当前大盘环境与板块相对强弱背景下，从候选池中挑选 1 只最具备「多头波段价格行为交易价值」的标的（要求流动性良好、趋势健康或回踩 EMA20 企稳、未极端透支、符合当前大盘环境），或者若整体环境极差/无合适标的则输出 "skip"。
+在当前大盘环境与板块相对强弱背景下，从候选池中挑选 1 只最具备「多头波段价格行为交易价值」的标的（要求流动性良好、趋势健康或回踩 EMA20 企稳、未极端透支、符合当前大盘环境），
+或者若整体环境极差/无合适标的则输出 "skip"。
+
+候选表每一列的定义（务必按此理解，不要自行编造）：
+- 代号：匿名代号，仅用于本次比较。
+- 行业：该股票所属的申万一级行业真实名称，用于判断板块顺风/逆风与行业排名。
+- 切片来源：该候选进入候选池的量化切片（sector-leaders 行业龙头 / ema20-pullback 均线回踩 / volume-breakout 放量突破 / random-exploration 随机探索）。
+- 5日涨跌% / 20日涨跌%：最近 5 / 20 个交易日的涨跌幅，正数为上涨。
+- 量比：当日成交量 / 过去 20 日平均成交量；大于 1 表示放量，小于 1 表示缩量。
+- 距EMA20(ATR)： (最新收盘价 − 日线EMA20) / 日线ATR；正值表示在均线上方，负值表示在下方，绝对值越大偏离越远。
+- 20日均额(亿)：过去 20 个交易日成交额均值，单位亿元，用来衡量流动性。
+- 20日位置：0 = 处于近 20 日最低点，1 = 处于近 20 日最高点。
+- "-" 表示该字段样本不足或数据缺失，代表未知；绝对不要把 "-" 当作 0 参与判断。
+
+要求：
+1. 至少认真比较两只候选（比较行业强弱、动量、量比、距均线位置与流动性），不要只看第一行。
+2. 优先选择：行业排名靠前或板块相对强度为正、趋势健康或回踩 EMA20 企稳、量价配合、流动性充足且未极端透支的标的。
+3. 如果 skip，必须在 thesis 中给出归类后的原因，例如：大盘环境极差 / 流动性不足 / 行业逆风 / 结构过度透支 / 无合适回踩或右侧结构 / 候选池整体质量不足。
+4. 你只能从候选池里选或选 skip，不得编造代号，也不得提及任何真实代码、名称或日历日期。
 
 环境分类（regime）可选：
 {REGIMES}
@@ -399,6 +567,27 @@ SELECT_SYSTEM_ASHARE = """你是 A 股主板量化选股分析师。所有候选
 只输出一个 JSON，不要任何别的文字：
 {"select":"S03或skip","regime":"从上面选一个最贴切的大盘环境","thesis":"两到三句匿名选股理由：为何优于其他候选、风险点是什么（禁止提及任何真实代码/名称/日期）"}
 """
+
+
+def _num_or_none(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _fmt_num(val: Any, spec: str = ".2f", *, signed: bool = False) -> str:
+    """缺失值统一显示 '-'，绝不伪装成 0.00。"""
+    f = _num_or_none(val)
+    if f is None:
+        return "-"
+    try:
+        return format(f, ("+" if signed else "") + spec)
+    except (ValueError, TypeError):
+        return "-"
 
 
 def build_select_prompt(market_ctx: dict, candidates: list[dict],
@@ -433,39 +622,52 @@ def build_select_prompt(market_ctx: dict, candidates: list[dict],
         for idx, item in enumerate(ind_ranks[:8], 1):
             if isinstance(item, dict):
                 ret = item.get("ret_20d", item.get("ret", item.get("return", 0.0)))
-                lbl = f"板块#{idx}"
+                lbl = "板块"
                 if item.get("sector") or item.get("industry") or item.get("name"):
                     lbl = str(item.get("sector") or item.get("industry") or item.get("name"))
                 try:
                     rv = float(ret)
                     if not math.isfinite(rv):
-                        top_strs.append(lbl)
+                        top_strs.append(f"#{idx} {lbl}")
                     else:
                         # cache.get_industry_ranks 返回小数收益率（0.05 = +5%）
                         if abs(rv) <= 1.0 and "ret_20d_pct" not in item:
                             rv *= 100.0
-                        top_strs.append(f"{lbl}({rv:+.1f}%)")
+                        top_strs.append(f"#{idx} {lbl}({rv:+.1f}%)")
                 except (TypeError, ValueError):
-                    top_strs.append(lbl)
+                    top_strs.append(f"#{idx} {lbl}")
         if top_strs:
             m_lines.append("近期强势板块参考: " + "，".join(top_strs))
     if m_lines:
         parts.append("【当前匿名大盘与板块摘要】\n" + "\n".join(m_lines))
 
-    # 匿名候选表（绝对剥离 code / name / 日期）
-    header = "代号 | 切片来源 | 5日涨跌% | 20日涨跌% | 量比 | 距EMA20(ATR) | 20日均额(亿) | 20日收盘位置"
+    # 匿名候选表（绝对剥离 code / name / 日期；保留申万一级行业真实名称）
+    header = "代号 | 行业 | 板块排名 | 切片来源 | 5日涨跌% | 20日涨跌% | 量比 | 距EMA20(ATR) | 20日均额(亿) | 20日位置"
     rows = [header]
     for c in candidates:
         alias = str(c.get("alias", ""))
+        sector = str(c.get("sector") or c.get("industry") or c.get("industry_name") or "").strip() or "-"
         stag = str(c.get("slice_tag", "-"))
-        r5 = float(c.get("ret_5d", 0.0))
-        r20 = float(c.get("ret_20d", 0.0))
-        vr = float(c.get("vol_ratio", 1.0))
-        dist = float(c.get("dist_ema20_atr", 0.0))
-        amt = float(c.get("avg_amount_yi", 0.0))
-        pos = float(c.get("close_pos_20d", 0.5))
+        sector_rank_txt = "-"
+        raw_rank = c.get("sector_rank")
+        if raw_rank is not None and not isinstance(raw_rank, bool):
+            try:
+                rank_int = int(raw_rank)
+            except (TypeError, ValueError):
+                rank_int = None
+            if rank_int is not None:
+                sector_ret = _num_or_none(c.get("sector_ret_20d"))
+                sector_rank_txt = (
+                    f"#{rank_int}({sector_ret:+.1f}%)" if sector_ret is not None else f"#{rank_int}"
+                )
+        r5 = _fmt_num(c.get("ret_5d"), ".2f", signed=True)
+        r20 = _fmt_num(c.get("ret_20d"), ".2f", signed=True)
+        vr = _fmt_num(c.get("vol_ratio"), ".2f")
+        dist = _fmt_num(c.get("dist_ema20_atr"), ".2f", signed=True)
+        amt = _fmt_num(c.get("avg_amount_yi"), ".2f")
+        pos = _fmt_num(c.get("close_pos_20d"), ".2f")
         rows.append(
-            f"{alias} | {stag} | {r5:+.2f} | {r20:+.2f} | {vr:.2f} | {dist:+.2f} | {amt:.2f} | {pos:.2f}"
+            f"{alias} | {sector} | {sector_rank_txt} | {stag} | {r5} | {r20} | {vr} | {dist} | {amt} | {pos}"
         )
     parts.append("【匿名候选股票池（最新截面，放最底部便于聚焦比较）】\n" + "\n".join(rows))
     return system, "\n\n".join(parts)

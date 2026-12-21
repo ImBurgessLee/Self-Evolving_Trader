@@ -52,6 +52,10 @@ _JOB_STATE: dict[str, Any] = {
     "split": None,
     "episodes": 0,
     "done": 0,
+    "completed": 0,
+    "attempted": 0,
+    "skipped": 0,
+    "data_missing": 0,
     "total": 0,
     "decider": None,
     "seed": None,
@@ -95,6 +99,19 @@ def _num(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _int_or_none(val: Any) -> int | None:
+    """把批次统计字段可靠地收敛为整数；布尔或非法值返回 None。"""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return int(f)
 
 
 def _avg(values: list[float]) -> float | None:
@@ -392,6 +409,24 @@ def _selection_cards_summary() -> dict[str, int]:
     return {name: len(items) for name, items in groups.items()}
 
 
+def _selection_score(card: dict[str, Any]) -> float | None:
+    """选股卡胜负口径：与 SelectionCardStore 对齐，优先 20 日超额。
+
+    仅当 ``excess_20d`` 缺失（None 或非数值）时才回退 ``excess_10d``，
+    避免同一张卡在概览、分组与卡片详情里胜负反复跳变。
+    """
+    fwd = card.get("forward_eval") if isinstance(card.get("forward_eval"), dict) else {}
+    for container in (card, fwd):
+        val = _num(container.get("excess_20d"))
+        if val is not None:
+            return val
+    for container in (card, fwd):
+        val = _num(container.get("excess_10d"))
+        if val is not None:
+            return val
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 请求模型
 # ---------------------------------------------------------------------------
@@ -422,17 +457,18 @@ def _run_backtest_worker(job_id: str, split: str, episodes: int, decider: str, s
         sig = inspect.signature(fn)
         params = sig.parameters
         accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        progress_ids: list[str] = []
 
         def _on_progress(*args: Any, **kwargs: Any) -> None:
             done_val = kwargs.get("done")
-            total_val = kwargs.get("total")
+            total_val = kwargs.get("total", kwargs.get("target"))
             ep_id = kwargs.get("episode_id") or kwargs.get("latest_episode")
             msg = kwargs.get("message") or kwargs.get("msg")
             if args:
                 if isinstance(args[0], dict):
                     payload = args[0]
                     done_val = payload.get("done", done_val)
-                    total_val = payload.get("total", total_val)
+                    total_val = payload.get("total", payload.get("target", total_val))
                     ep_id = payload.get("episode_id") or payload.get("latest_episode") or ep_id
                     msg = payload.get("message") or msg
                 elif len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], int):
@@ -446,6 +482,7 @@ def _run_backtest_worker(job_id: str, split: str, episodes: int, decider: str, s
                     _JOB_STATE["total"] = total_val
                 if ep_id:
                     _JOB_STATE["latest_episode"] = str(ep_id)
+                    progress_ids.append(str(ep_id))
             if msg:
                 _append_log(str(msg))
             elif ep_id:
@@ -475,8 +512,15 @@ def _run_backtest_worker(job_id: str, split: str, episodes: int, decider: str, s
         result = fn(**kwargs)
         latest = None
         done_count = episodes
+        completed: int | None = None
+        attempted: int | None = None
+        skipped: int | None = None
+        data_missing: int | None = None
+
         if isinstance(result, list):
             done_count = len(result)
+            completed = done_count
+            attempted = done_count
             if result:
                 last = result[-1]
                 if isinstance(last, dict):
@@ -485,21 +529,56 @@ def _run_backtest_worker(job_id: str, split: str, episodes: int, decider: str, s
                     latest = last
         elif isinstance(result, dict):
             eps = result.get("episodes")
-            if isinstance(eps, list):
-                done_count = len(eps)
-                if eps:
-                    last = eps[-1]
+            eps_list = eps if isinstance(eps, list) else None
+            attempted = _int_or_none(result.get("attempted"))
+            completed = _int_or_none(result.get("completed"))
+            skipped = _int_or_none(result.get("skipped"))
+            data_missing = _int_or_none(result.get("data_missing"))
+            if eps_list is not None:
+                done_count = len(eps_list)
+                if completed is None:
+                    completed = done_count
+                if eps_list:
+                    last = eps_list[-1]
                     latest = last.get("episode_id") if isinstance(last, dict) else str(last)
-            elif isinstance(result.get("done"), int):
-                done_count = result["done"]
+            elif completed is not None:
+                # 关键修复：批次返回 completed 时必须如实使用，不能回退为请求局数。
+                done_count = completed
+            else:
+                legacy_done = _int_or_none(result.get("done"))
+                if legacy_done is not None:
+                    done_count = legacy_done
+                    completed = legacy_done
             if result.get("latest_episode"):
                 latest = str(result["latest_episode"])
+            elif latest is None and progress_ids:
+                latest = progress_ids[-1]
+            if attempted is None:
+                attempted = done_count + (skipped or 0) + (data_missing or 0)
+        elif progress_ids:
+            latest = progress_ids[-1]
+
+        final_done = max(0, int(done_count))
+        final_completed = max(0, int(completed if completed is not None else final_done))
+        final_attempted = max(
+            0,
+            int(attempted if attempted is not None else (final_done + (skipped or 0) + (data_missing or 0))),
+        )
+        final_skipped = max(0, int(skipped or 0))
+        final_data_missing = max(0, int(data_missing or 0))
 
         with _JOB_LOCK:
-            _JOB_STATE["done"] = max(_JOB_STATE["done"], done_count)
+            _JOB_STATE["done"] = final_done
+            _JOB_STATE["completed"] = final_completed
+            _JOB_STATE["attempted"] = final_attempted
+            _JOB_STATE["skipped"] = final_skipped
+            _JOB_STATE["data_missing"] = final_data_missing
             if latest:
                 _JOB_STATE["latest_episode"] = str(latest)
-        _append_log(f"回测任务完成: {done_count} 局")
+        _append_log(
+            f"回测任务完成: completed={final_completed} / attempted={final_attempted} "
+            f"skipped={final_skipped} data_missing={final_data_missing}"
+        )
     except Exception as exc:
         with _JOB_LOCK:
             _JOB_STATE["error"] = f"{type(exc).__name__}: {exc}"
@@ -600,12 +679,16 @@ def api_ashare_cards(
         selected = groups_map.get(active, [])
     else:
         groups_map = _load_selection_card_groups()
+        selected_scores = {
+            name: [_selection_score(c) for c in items]
+            for name, items in groups_map.items()
+        }
         group_rows = [
             {
                 "name": name,
                 "total": len(items),
-                "wins": sum(1 for c in items if (_num(c.get("excess_10d")) or _num((c.get("forward_eval") or {}).get("excess_10d")) or 0) > 0),
-                "losses": sum(1 for c in items if (_num(c.get("excess_10d")) or _num((c.get("forward_eval") or {}).get("excess_10d")) or 0) < 0),
+                "wins": sum(1 for s in selected_scores.get(name, []) if s is not None and s > 0),
+                "losses": sum(1 for s in selected_scores.get(name, []) if s is not None and s < 0),
                 "other": 0,
             }
             for name, items in sorted(groups_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))
@@ -665,6 +748,10 @@ def api_ashare_run(req: RunRequest):
             "split": split,
             "episodes": req.episodes,
             "done": 0,
+            "completed": 0,
+            "attempted": 0,
+            "skipped": 0,
+            "data_missing": 0,
             "total": req.episodes,
             "decider": decider,
             "seed": req.seed,

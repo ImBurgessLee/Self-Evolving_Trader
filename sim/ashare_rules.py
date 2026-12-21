@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date as _date
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -43,6 +44,29 @@ def _get_int(bar: Any, key: str) -> int | None:
     return int(f) if f is not None else None
 
 
+def _valid_trade_date(val: Any) -> int | None:
+    """严格解析真实的 YYYYMMDD 交易日；0/NaN/非法日历日一律返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f != int(f):
+        return None
+    d = int(f)
+    if not (19900101 <= d <= 21001231):
+        return None
+    y, m, dd = d // 10000, (d // 100) % 100, d % 100
+    if not (1990 <= y <= 2100):
+        return None
+    try:
+        _date(y, m, dd)
+    except ValueError:
+        return None
+    return d
+
+
 @dataclass(frozen=True)
 class AShareCosts:
     """A 股主板现货交易成本（单位：bp = 0.01%）。"""
@@ -70,7 +94,10 @@ class AShareCosts:
             return 0.0
         buy_cost = float(pos.entry) * self.buy_rate
         if pos.half_closed:
-            sell_notional = 0.5 * float(pos.tp1) + 0.5 * float(exit_px)
+            # 半仓成本必须按 TP1 的实际成交价，而不是计划价（跳空时两者不同）。
+            tp1_px = getattr(pos, "tp1_exit_px", None)
+            tp1_px = float(tp1_px) if tp1_px is not None else float(pos.tp1)
+            sell_notional = 0.5 * tp1_px + 0.5 * float(exit_px)
         else:
             sell_notional = float(exit_px)
         sell_cost = sell_notional * self.sell_rate
@@ -78,18 +105,35 @@ class AShareCosts:
 
 
 def _is_suspended_or_no_vol(bar: Any) -> bool:
-    susp = _get_field(bar, "is_suspended", False)
-    if susp is not None:
-        try:
-            if not (isinstance(susp, float) and math.isnan(susp)) and bool(susp):
-                return True
-        except (TypeError, ValueError):
-            pass
+    if _has_field(bar, "is_suspended"):
+        susp = _get_field(bar, "is_suspended", False)
+        if susp is not None:
+            try:
+                if not (isinstance(susp, float) and math.isnan(susp)) and bool(susp):
+                    return True
+            except (TypeError, ValueError):
+                pass
     for col in ("volume", "tick_volume"):
         if _has_field(bar, col):
-            v = _get_float(bar, col)
-            if v is not None and v <= 0:
+            raw = _get_field(bar, col, None)
+            if raw is None:
+                # 有量能列但缺值视同 NaN -> 不可成交（fail-closed）。
                 return True
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                return True
+            if not math.isfinite(v) or v <= 0:
+                return True
+    return False
+
+
+def _ohlc_invalid(bar: Any) -> bool:
+    """A 股撮合必须有完整且为正的 OHLC，缺失/NaN 一律 fail-closed。"""
+    for col in ("open", "high", "low", "close"):
+        v = _get_float(bar, col)
+        if v is None or v <= 0:
+            return True
     return False
 
 
@@ -120,17 +164,25 @@ class AShareRules:
         return side == "buy"
 
     def is_locked_t1(self, pos, bar: Any) -> bool:
-        entry_td = getattr(pos, "entry_trade_date", None)
-        if entry_td is None or not _has_field(bar, "trade_date"):
-            return False
-        bar_td = _get_int(bar, "trade_date")
+        entry_td = _valid_trade_date(getattr(pos, "entry_trade_date", None))
+        if entry_td is None:
+            # 未知/非法买入交易日无法证明 T+1 已解锁 -> fail-closed 继续锁仓。
+            return True
+        bar_td = _valid_trade_date(_get_field(bar, "trade_date", None))
         if bar_td is None:
-            return False
-        return bar_td <= int(entry_td)
+            # 缺/非法交易日无法证明已解锁 -> fail-closed 继续锁仓。
+            return True
+        return bar_td <= entry_td
 
     def is_buy_blocked(self, order, bar: Any) -> tuple[bool, str]:
+        if _ohlc_invalid(bar):
+            return True, "行情缺失或无有效价格"
         if _is_suspended_or_no_vol(bar):
             return True, "停牌或无成交"
+        if self.t_plus_1:
+            # 没有交易日就无法在成交时记录 T+1 买入日 -> fail-closed 拒绝买入。
+            if _valid_trade_date(_get_field(bar, "trade_date", None)) is None:
+                return True, "缺交易日无法记录T+1买入日"
         if not self.limit_check:
             return False, ""
         hi_lim = _get_limit_up(bar)
@@ -145,6 +197,8 @@ class AShareRules:
         return False, ""
 
     def is_sell_blocked(self, bar: Any) -> tuple[bool, str]:
+        if _ohlc_invalid(bar):
+            return True, "行情缺失或无有效价格"
         if _is_suspended_or_no_vol(bar):
             return True, "停牌或无成交"
         if not self.limit_check:
@@ -184,11 +238,32 @@ class AShareRules:
                 return None
         else:
             return None
+        # 跳空越过结构位：开仓即失效，不按更差价格成交。
+        if order.kind == "stop" and order.tp1 > 0 and fill >= float(order.tp1):
+            return None
+        if order.kind == "limit" and order.sl > 0 and fill <= float(order.sl):
+            return None
         if self.limit_check:
             hi_lim = _get_limit_up(bar)
             if hi_lim is not None and fill > hi_lim + 1e-6:
                 return None
         return float(fill)
+
+    def is_order_gap_invalidated(self, order, bar: Any) -> tuple[bool, str]:
+        """开盘跳空直接越过 TP1/止损时，挂单已失去风控意义 -> 撤单失效。"""
+        if order is None or not self.can_open(order.side) or _ohlc_invalid(bar):
+            return False, ""
+        if _is_suspended_or_no_vol(bar):
+            return False, ""
+        bar_open = float(bar["open"])
+        entry = float(order.entry)
+        if order.kind == "stop" and bar_open >= entry and order.tp1 > 0 \
+                and bar_open >= float(order.tp1):
+            return True, "开盘跳空越过TP1，挂单失效撤单"
+        if order.kind == "limit" and bar_open <= entry and order.sl > 0 \
+                and bar_open <= float(order.sl):
+            return True, "开盘跳空跌破止损，挂单失效撤单"
+        return False, ""
 
     def exit_check(self, pos, bar: Any, bar_time: int, *, exit_order=None,
                    use_ticks: bool = False, settled_at: int | None = None) -> tuple[bool, float | None, str]:
