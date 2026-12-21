@@ -9,6 +9,7 @@ import datetime as dt
 import inspect
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -30,6 +31,8 @@ from ashare.config import (
 ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ASHARE_HTML = STATIC_DIR / "ashare.html"
+# R2-P0-7：A 股工作台独立模型配置，绝不写原版实盘的 web/.model_cfg.json。
+ASHARE_MODEL_CFG_FILE = ROOT / "web" / ".ashare_model_cfg.json"
 
 PAGE_SIZE = 8
 EPISODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -75,6 +78,8 @@ _JOB_STATE: dict[str, Any] = {
     "attempted": 0,
     "skipped": 0,
     "data_missing": 0,
+    "errors": 0,
+    "last_error": None,
     "total": 0,
     "decider": None,
     "seed": None,
@@ -101,6 +106,7 @@ _JOB_STATE: dict[str, Any] = {
     "position_pct": 0,
     "position_summary": "空仓",
     "position_t1_locked": False,
+    "terminal_status": "",
     "calls": 0,
     "prompt_tokens": 0,
     "completion_tokens": 0,
@@ -135,9 +141,24 @@ def _job_snapshot() -> dict[str, Any]:
         }
 
 
+def _json_safe(obj: Any) -> Any:
+    """递归把 NaN/Inf 替换成 None，保证实时快照严格可 JSON 序列化。"""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def _live_snapshot() -> dict[str, Any]:
     with _JOB_LOCK:
-        return {
+        return _json_safe({
             "live_version": int(_JOB_STATE.get("live_version") or 0),
             "running": bool(_JOB_STATE.get("running")),
             "job_id": _JOB_STATE.get("job_id"),
@@ -145,7 +166,7 @@ def _live_snapshot() -> dict[str, Any]:
             "stage_label": _JOB_STATE.get("stage_label") or "",
             "episode_id": _JOB_STATE.get("current_episode_id"),
             "episode": _LIVE_EPISODE,
-        }
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +230,86 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_base(base: Any) -> str:
+    """与 sim.llm._normalize_base 一致：补齐百炼 Token Plan 版本路径。"""
+    text = str(base or "").strip()
+    token_plan = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode"
+    if text.rstrip("/") == token_plan:
+        return token_plan + "/v1"
+    return text
+
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "****"
+    return key[:3] + "****" + key[-4:]
+
+
+def _read_ashare_model_cfg() -> dict[str, Any] | None:
+    try:
+        data = json.loads(Path(ASHARE_MODEL_CFG_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _effective_ashare_model_cfg(data: dict[str, Any]) -> dict[str, str]:
+    """P1-4-cfg：把 A 股配置补齐为完整 base/model/key（空字段用自身默认）。
+
+    只配置 key/model 时走 legacy 接口；只配置 base 时使用该接口的默认模型。
+    绝不读取/继承原版实盘 ``sim.llm.OVERRIDE_*``（``web/.model_cfg.json``）。
+    """
+    raw_base = _normalize_base(data.get("base"))
+    raw_model = str(data.get("model") or "").strip()
+    raw_key = str(data.get("key") or "").strip()
+    try:
+        from sim import llm
+        legacy_base = _normalize_base(getattr(llm, "_LEGACY_BASE", ""))
+        default_base = _normalize_base(getattr(llm, "BASE", ""))
+        legacy_model = str(getattr(llm, "_LEGACY_MODEL", "") or "").strip()
+        default_model = str(getattr(llm, "MODEL", "") or "").strip()
+    except Exception:
+        legacy_base = default_base = legacy_model = default_model = ""
+    base = raw_base or (legacy_base if (raw_model or raw_key) else default_base)
+    if not base:
+        base = legacy_base or default_base
+    if raw_model:
+        model = raw_model
+    elif legacy_base and base.rstrip("/") == legacy_base.rstrip("/"):
+        model = legacy_model
+    else:
+        model = default_model or legacy_model
+    return {"base": base, "model": model, "key": raw_key}
+
+
 def _safe_model_config() -> dict[str, Any]:
+    """优先读取 A 股独立配置文件；不存在时只读回退 sim.llm.model_config()。
+
+    绝不调用 ``sim.llm.set_overrides``，因此原版实盘的全局 OVERRIDE_* 与
+    ``web/.model_cfg.json`` 永远不会被 A 股工作台读写。
+    """
+    data = _read_ashare_model_cfg()
+    if data is not None:
+        cfg = _effective_ashare_model_cfg(data)
+        base = cfg["base"]
+        model = cfg["model"]
+        key = cfg["key"]
+        return {
+            "base": base,
+            "model": model,
+            "key_mask": _mask_key(key),
+            "has_key": bool(key),
+            "is_custom": bool(
+                _normalize_base(data.get("base"))
+                or str(data.get("model") or "").strip()
+                or str(data.get("key") or "").strip()
+            ),
+            "source": "ashare",
+        }
     try:
         from sim import llm
         cfg = llm.model_config()
@@ -220,6 +320,7 @@ def _safe_model_config() -> dict[str, Any]:
                 "key_mask": cfg.get("key_mask", ""),
                 "has_key": bool(cfg.get("has_key")),
                 "is_custom": bool(cfg.get("is_custom")),
+                "source": "fallback",
             }
     except Exception as exc:
         return {
@@ -228,10 +329,13 @@ def _safe_model_config() -> dict[str, Any]:
             "key_mask": "",
             "has_key": False,
             "is_custom": False,
+            "source": "fallback",
             "error": str(exc),
         }
-    return {"base": "", "model": "", "key_mask": "", "has_key": False, "is_custom": False}
-
+    return {
+        "base": "", "model": "", "key_mask": "", "has_key": False,
+        "is_custom": False, "source": "fallback",
+    }
 
 def _cache_stats() -> dict[str, Any]:
     cache_path = Path(CACHE_DB)
@@ -717,6 +821,7 @@ def _run_backtest_worker(
                     ("completion_tokens", "completion_tokens"),
                     ("cards_added_trading", "cards_added_trading"),
                     ("cards_added_selection", "cards_added_selection"),
+                    ("errors", "errors"),
                 ):
                     iv = _int_or_none(payload.get(src_k))
                     if iv is not None:
@@ -735,6 +840,10 @@ def _run_backtest_worker(
                     _JOB_STATE["position_summary"] = str(payload.get("position_summary") or "")
                 if "position_t1_locked" in payload:
                     _JOB_STATE["position_t1_locked"] = bool(payload.get("position_t1_locked"))
+                if "terminal_status" in payload or stage == "selecting":
+                    _JOB_STATE["terminal_status"] = str(payload.get("terminal_status") or "")
+                if payload.get("last_error"):
+                    _JOB_STATE["last_error"] = str(payload.get("last_error"))
                 if stage in ("selecting", "loading_data", "planning") and "position_status" not in payload:
                     _JOB_STATE["position_status"] = "flat"
                     _JOB_STATE["position_pct"] = 0
@@ -801,6 +910,7 @@ def _run_backtest_worker(
                     ("completion_tokens", "completion_tokens"),
                     ("cards_added_trading", "cards_added_trading"),
                     ("cards_added_selection", "cards_added_selection"),
+                    ("errors", "errors"),
                 ):
                     iv = _int_or_none(payload.get(src_k))
                     if iv is not None:
@@ -820,7 +930,9 @@ def _run_backtest_worker(
                     })
                     if len(_JOB_STATE["recent_results"]) > _MAX_RECENT_RESULTS:
                         del _JOB_STATE["recent_results"][:-_MAX_RECENT_RESULTS]
-                elif payload.get("status") in ("skip", "skipped", "data_missing"):
+                if payload.get("last_error"):
+                    _JOB_STATE["last_error"] = str(payload.get("last_error"))
+                if payload.get("status") in ("skip", "skipped", "data_missing"):
                     _JOB_STATE["recent_results"].append({
                         "episode_id": "",
                         "as_of_date": _int_or_none(payload.get("as_of_date")),
@@ -876,6 +988,8 @@ def _run_backtest_worker(
         attempted: int | None = None
         skipped: int | None = None
         data_missing: int | None = None
+        errors: int | None = None
+        last_error: str | None = None
         was_stopped = bool(stop_event is not None and stop_event.is_set())
 
         if isinstance(result, list):
@@ -895,6 +1009,9 @@ def _run_backtest_worker(
             completed = _int_or_none(result.get("completed"))
             skipped = _int_or_none(result.get("skipped"))
             data_missing = _int_or_none(result.get("data_missing"))
+            errors = _int_or_none(result.get("errors"))
+            if result.get("last_error"):
+                last_error = str(result["last_error"])
             if result.get("stopped"):
                 was_stopped = True
             if eps_list is not None:
@@ -929,6 +1046,20 @@ def _run_backtest_worker(
         )
         final_skipped = max(0, int(skipped or 0))
         final_data_missing = max(0, int(data_missing or 0))
+        final_errors = max(0, int(errors or 0))
+        with _JOB_LOCK:
+            live_errors = _int_or_none(_JOB_STATE.get("errors"))
+            if live_errors is not None:
+                final_errors = max(final_errors, max(0, int(live_errors)))
+            if _JOB_STATE.get("last_error") and not last_error:
+                last_error = str(_JOB_STATE.get("last_error"))
+
+        terminal_error = final_completed == 0 and final_errors > 0
+        if last_error is None and terminal_error:
+            last_error = (
+                f"训练未产出任何完成局：errors={final_errors}，"
+                f"skipped={final_skipped}，data_missing={final_data_missing}"
+            )
 
         with _JOB_LOCK:
             _JOB_STATE["done"] = final_done
@@ -936,13 +1067,25 @@ def _run_backtest_worker(
             _JOB_STATE["attempted"] = final_attempted
             _JOB_STATE["skipped"] = final_skipped
             _JOB_STATE["data_missing"] = final_data_missing
+            _JOB_STATE["errors"] = final_errors
+            _JOB_STATE["last_error"] = last_error
             _JOB_STATE["stopped"] = was_stopped
-            _JOB_STATE["stage"] = "stopped" if was_stopped else "done"
-            _JOB_STATE["stage_label"] = (
-                f"已手动停止 · 完成 {final_completed} 局"
-                if was_stopped
-                else f"训练完成 · 共完成 {final_completed} 局"
-            )
+            if terminal_error:
+                # C-P1-9：0 完成 + 有错误时绝不再显示「训练完成 0 局」。
+                _JOB_STATE["stage"] = "error"
+                _JOB_STATE["error"] = last_error
+                _JOB_STATE["stage_label"] = (
+                    f"训练失败 · 0 局完成（错误 {final_errors} 次）"
+                )
+            else:
+                _JOB_STATE["stage"] = "stopped" if was_stopped else "done"
+                _JOB_STATE["stage_label"] = (
+                    f"已手动停止 · 完成 {final_completed} 局"
+                    if was_stopped
+                    else f"训练完成 · 共完成 {final_completed} 局"
+                )
+                if final_errors:
+                    _JOB_STATE["stage_label"] += f"（错误 {final_errors} 次，已隔离继续）"
             if isinstance(result, dict):
                 for k in ("calls", "prompt_tokens", "completion_tokens", "cards_added_trading", "cards_added_selection"):
                     iv = _int_or_none(result.get(k))
@@ -952,8 +1095,10 @@ def _run_backtest_worker(
                 _JOB_STATE["latest_episode"] = str(latest)
         _append_log(
             f"{'回测任务已停止' if was_stopped else '回测任务完成'}: completed={final_completed} / attempted={final_attempted} "
-            f"skipped={final_skipped} data_missing={final_data_missing}"
+            f"skipped={final_skipped} data_missing={final_data_missing} errors={final_errors}"
         )
+        if terminal_error:
+            _append_log(f"训练失败摘要: {last_error}")
     except Exception as exc:
         with _JOB_LOCK:
             _JOB_STATE["error"] = f"{type(exc).__name__}: {exc}"
@@ -996,6 +1141,11 @@ def api_ashare_overview():
             "test": test,
             "total": total,
             "by_decider": summary.get("by_decider") if isinstance(summary.get("by_decider"), dict) else {},
+            "by_split_decider": (
+                summary.get("by_split_decider")
+                if isinstance(summary.get("by_split_decider"), dict)
+                else {}
+            ),
             "ashare_environment_stats": summary.get("ashare_environment_stats")
             if isinstance(summary.get("ashare_environment_stats"), list)
             else [],
@@ -1228,6 +1378,41 @@ def api_ashare_run(req: RunRequest):
                 {"ok": False, "error": "已有回测任务正在运行中", "job": _JOB_STATE["job_id"]},
                 status_code=409,
             )
+        # R2-P0-8：跨进程互斥——另一个进程（或 CLI）已占用产物目录时直接 409。
+        # P0-1：必须用真实非阻塞抢锁探测，而不是看锁文件是否存在（release
+        # 会保留锁文件，文件存在 ≠ 仍被持有）。
+        try:
+            from ashare import backtest as _ashare_bt
+            probe = None
+            acquire = getattr(_ashare_bt, "acquire_run_lock", None)
+            if callable(acquire):
+                probe = acquire(EPISODES_DIR, timeout=0)
+                if probe is None:
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": (
+                                "A 股回测产物目录已被其他进程占用"
+                                f"（{getattr(_ashare_bt, 'ASHARE_RUN_LOCK_NAME', '.ashare_run.lock')}）"
+                            ),
+                        },
+                        status_code=409,
+                    )
+                probe.release()
+            elif callable(getattr(_ashare_bt, "ashare_run_lock_held", None)) and _ashare_bt.ashare_run_lock_held(EPISODES_DIR):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            "A 股回测产物目录已被其他进程占用"
+                            f"（{getattr(_ashare_bt, 'ASHARE_RUN_LOCK_NAME', '.ashare_run.lock')}）"
+                        ),
+                    },
+                    status_code=409,
+                )
+        except Exception:
+            # 锁探测失败不应阻止正常启动；批次入口本身仍会再次强校验。
+            pass
         job_id = f"bt_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         _LIVE_EPISODE = None
         _STOP_EVENT = stop_event
@@ -1271,6 +1456,9 @@ def api_ashare_run(req: RunRequest):
             "completion_tokens": 0,
             "cards_added_trading": 0,
             "cards_added_selection": 0,
+            "errors": 0,
+            "last_error": None,
+            "terminal_status": "",
             "stop_requested": False,
             "stopped": False,
             "live_version": int(_JOB_STATE.get("live_version") or 0) + 1,
@@ -1339,9 +1527,41 @@ def api_ashare_set_config(req: ConfigRequest):
     if base and not re.match(r"^https?://", base, re.IGNORECASE):
         return JSONResponse({"ok": False, "error": "API Base 必须以 http:// 或 https:// 开头"}, status_code=400)
 
+    # R2-P0-7：只写 A 股独立配置文件；绝不调用 sim.llm.set_overrides，
+    # 因此不会污染原版实盘的 OVERRIDE_* 与 web/.model_cfg.json。
+    path = Path(ASHARE_MODEL_CFG_FILE)
+    existing = _read_ashare_model_cfg() or {}
+    old_base = _normalize_base(existing.get("base"))
+    new_base = _normalize_base(base) if base is not None else old_base
+    new_model = model if model is not None else str(existing.get("model") or "").strip()
+    existing_key = str(existing.get("key") or "").strip()
+    if key:
+        new_key = key
+    elif base is not None and new_base != old_base:
+        # 接口换了却没有提供新 Key：清空旧 Key，避免把旧服务凭据发给新端点。
+        new_key = ""
+    else:
+        new_key = existing_key
+    payload = {"base": new_base, "model": new_model, "key": new_key}
     try:
-        from sim import llm
-        llm.set_overrides(base=base, model=model, key=key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         cfg = _safe_model_config()
     except Exception as exc:
         return JSONResponse({"ok": False, "error": f"保存配置失败: {exc}"}, status_code=500)

@@ -15,9 +15,10 @@ import math
 import os
 import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -167,6 +168,9 @@ class _HarnessCase(unittest.TestCase):
         episode_id: str = "ashare_train_0001",
         capture_labels: list[dict] | None = None,
         decider_factory=None,
+        selector=None,
+        stop_event=None,
+        live_cb=None,
     ):
         dates = trading_dates or _weekdays(2023, 11, 1, 40)
         as_of = int(dates[5])
@@ -206,7 +210,7 @@ class _HarnessCase(unittest.TestCase):
                 as_of,
                 split=split,
                 episode_id=episode_id,
-                selector=_StubSelector(),
+                selector=selector or _StubSelector(),
                 decider_factory=factory,
                 rng=random.Random(7),
                 sync_fn=None,
@@ -217,6 +221,8 @@ class _HarnessCase(unittest.TestCase):
                 summary_json=ep_dir / "summary.json",
                 save_cards_flag=True,
                 status_out=status,
+                stop_event=stop_event,
+                live_cb=live_cb,
             )
         return {
             "ep": ep, "status": status, "cache": cache, "captured": captured,
@@ -1366,6 +1372,658 @@ class TestEnvironmentStatsAndSummary(unittest.TestCase):
         self.assertNotIn("Infinity", raw)
         loaded = json.loads(raw)
         self.assertIsNone(loaded["overall"]["avg_net_R"])
+
+
+class TestR2HardeningRegressions(unittest.TestCase):
+    """R2-P0-3/5/7/8/9 + A/B/C P1 的回归测试。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _card(
+        card_id: str,
+        *,
+        credit: float = 0.5,
+        available_at: int = 20240110,
+        source: str = "ai",
+    ) -> dict:
+        return {
+            "card_id": card_id,
+            "cycle": "上涨通道",
+            "fmt": 4,
+            "split": "train",
+            "source": source,
+            "credit_R": credit,
+            "available_at": int(available_at),
+            "meta": {
+                "split": "train",
+                "as_of_date": 20240102,
+                "end_trade_date": int(available_at),
+                "available_at": int(available_at),
+                "source": source,
+            },
+            "decision": {
+                "action": "place_stop", "side": "buy", "entry": 100.0,
+                "sl": 97.0, "tp1": 104.0, "tp2": 108.0,
+            },
+            "result": {"outcome": "止盈", "R": 0.5},
+            "reason": f"案例{card_id}",
+        }
+
+    @staticmethod
+    def _write(path: Path, cards: list[dict]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in cards) + "\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _read(path: Path) -> list[dict]:
+        if not path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_ai_keep_rejects_null_and_invalid_keep_lists(self) -> None:
+        cards = [self._card("k1"), self._card("k2", credit=-0.4)]
+        invalid_outputs = [
+            '{"keep": null}',
+            '{"keep": []}',
+            '{"keep": [1, "2"]}',
+            '{"keep": [99]}',
+            '{"keep": [true]}',
+            '{"keep": {"x": 1}}',
+            "not json",
+        ]
+        for payload in invalid_outputs:
+            with patch("sim.llm.chat", return_value=(payload, {})):
+                self.assertIsNone(
+                    BT._ask_ai_keep_ashare(cards, 1, "正向", as_of_date=20240120)
+                )
+        # keep=[1] 合法：只保留第一张，不补第二张。
+        with patch("sim.llm.chat", return_value=('{"keep": [1]}', {})):
+            self.assertEqual(
+                BT._ask_ai_keep_ashare(cards, 1, "正向", as_of_date=20240120),
+                ["k1"],
+            )
+        # 非法输出整体降级为确定性保留，绝不抛异常。
+        with patch("sim.llm.chat", return_value=('{"keep": null}', {})):
+            kept, dropped, how = BT._keep_ashare_side(
+                cards, 1, "正向", allow_ai=True, as_of_date=20240120,
+            )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(len(dropped), 1)
+        self.assertTrue(how.startswith("fallback"))
+
+    def test_maybe_compress_invalid_keep_never_raises(self) -> None:
+        cards_dir = self.tmp_dir / "compress_keep"
+        self._write(cards_dir / "上涨通道.jsonl", [
+            self._card("a", credit=0.9),
+            self._card("b", credit=0.2),
+            self._card("c", credit=-0.3),
+        ])
+        for bad_keep in (None, "oops", True):
+            res = BT.maybe_compress_ashare_cards(
+                "上涨通道", cards_dir, trigger=2, keep=bad_keep,
+            )
+            self.assertIsInstance(res, dict)
+            self.assertEqual(res["keep"], BT.COMPRESS_KEEP)
+
+    def test_archived_cards_remain_visible_to_earlier_cross_sections(self) -> None:
+        cards_dir = self.tmp_dir / "trading_archive"
+        keep = self._card("keep", credit=0.9)
+        drop = self._card("drop", credit=0.1)
+        self._write(cards_dir / "上涨通道.jsonl", [keep, drop])
+
+        res = BT.maybe_compress_ashare_cards(
+            "上涨通道", cards_dir, trigger=2, keep=1, as_of_date=20240301,
+            source_filter="ai",
+        )
+        self.assertTrue(res["compressed"])
+        archived = self._read(cards_dir / "compressed_out" / "上涨通道.jsonl")
+        self.assertEqual([c["card_id"] for c in archived], ["drop"])
+        self.assertEqual(archived[0]["archived_at_as_of"], 20240301)
+
+        early = BT._pick_ashare_trading_cards_text(
+            "上涨通道", 20240120, cards_dir, source_filter="ai",
+        )
+        self.assertIn("案例drop", early)
+        self.assertIn("案例keep", early)
+
+        late = BT._pick_ashare_trading_cards_text(
+            "上涨通道", 20240301, cards_dir, source_filter="ai",
+        )
+        self.assertNotIn("案例drop", late)
+        self.assertIn("案例keep", late)
+
+    def test_episode_csv_append_is_idempotent_by_episode_id(self) -> None:
+        csv_path = self.tmp_dir / "episodes.csv"
+
+        def _ep(ep_id: str, net: float) -> dict:
+            return {
+                "episode_id": ep_id,
+                "cycle": "震荡区间",
+                "upper": 10.0, "lower": 8.0, "atr": 0.5,
+                "outcome": "止盈", "gross_R": net, "cost_R": 0.1,
+                "net_R": net, "result_R": net,
+                "steps": [],
+                "meta": {"split": "train", "as_of_date": 20240102},
+            }
+
+        BT._append_episode_csv(_ep("ep_same", 0.5), csv_path)
+        BT._append_episode_csv(_ep("ep_same", 0.9), csv_path)
+        BT._append_episode_csv(_ep("ep_other", -0.2), csv_path)
+        import csv as _csv
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            rows = list(_csv.DictReader(fh))
+        self.assertEqual([r["episode_id"] for r in rows], ["ep_same", "ep_other"])
+        self.assertEqual(float(rows[0]["net_R"]), 0.9)
+        self.assertEqual(
+            [p.name for p in csv_path.parent.iterdir() if p.name.endswith(".tmp")],
+            [],
+        )
+
+    def test_cross_process_lock_and_episode_reservation(self) -> None:
+        ep_dir = self.tmp_dir / "locked_episodes"
+        first = BT.acquire_run_lock(ep_dir, timeout=0)
+        self.assertIsNotNone(first)
+        try:
+            self.assertTrue(BT.ashare_run_lock_held(ep_dir))
+            self.assertIsNone(BT.acquire_run_lock(ep_dir, timeout=0))
+        finally:
+            first.release()
+        self.assertFalse(BT.ashare_run_lock_held(ep_dir))
+
+        slot = BT._reserve_episode_slot(ep_dir, "ashare_train_0001")
+        self.assertIsNotNone(slot)
+        self.assertIsNone(BT._reserve_episode_slot(ep_dir, "ashare_train_0001"))
+        BT._release_episode_slot(slot)
+        slot2 = BT._reserve_episode_slot(ep_dir, "ashare_train_0001")
+        self.assertIsNotNone(slot2)
+        BT._release_episode_slot(slot2)
+
+    def test_live_payload_sanitizes_nested_non_finite(self) -> None:
+        payload = {
+            "stage": "trading",
+            "live_episode": {
+                "episode_id": "live_1",
+                "net_R": float("nan"),
+                "steps": [{"bar_index": 1, "extra": {"atr": float("inf")}}],
+            },
+        }
+        cleaned = BT._clean_live_payload(payload)
+        self.assertIsNone(cleaned["live_episode"]["net_R"])
+        self.assertIsNone(cleaned["live_episode"]["steps"][0]["extra"]["atr"])
+        self.assertEqual(cleaned["stage"], "trading")
+
+    def test_ashare_model_scope_is_isolated_from_global_overrides(self) -> None:
+        from sim import llm
+        cfg_file = self.tmp_dir / ".ashare_model_cfg.json"
+        cfg_file.write_text(json.dumps({
+            "base": "https://ashare.example.com/v1",
+            "model": "ashare-model",
+            "key": "sk-ashare-secret",
+        }), encoding="utf-8")
+        before = (llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY)
+        with patch.object(BT, "ASHARE_MODEL_CFG_FILE", cfg_file), \
+                patch.multiple(llm, OVERRIDE_BASE="", OVERRIDE_MODEL="", OVERRIDE_KEY=""):
+            with BT._ashare_model_scope():
+                self.assertEqual(llm._base(), "https://ashare.example.com/v1")
+                self.assertEqual(llm._model(), "ashare-model")
+                self.assertEqual(
+                    llm._key("https://ashare.example.com/v1"), "sk-ashare-secret",
+                )
+            # 退出上下文即恢复全局默认，绝不残留。
+            self.assertEqual(llm.OVERRIDE_BASE, "")
+        self.assertEqual(
+            (llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY), before,
+        )
+
+    def test_rezone_trace_alignment_after_opening_skip(self) -> None:
+        ep = {
+            "steps": [
+                {"event": "skip", "bar_index": 5, "from_bar": 6},
+                {"bar_index": 7, "decision": {"action": "hold"}},
+                {"event": "init_zone", "bar_index": 10},
+                {"event": "rezone", "bar_index": 14},
+            ],
+            "meta": {
+                "plan_trace": {"user": "initial-skipped"},
+                "rezone_traces": [{"user": "post-skip"}, {"user": "later"}],
+            },
+        }
+        BT._attach_rezone_trace_bar_indices(ep)
+        traces = ep["meta"]["rezone_traces"]
+        self.assertEqual([t["bar_index"] for t in traces], [10, 14])
+        self.assertEqual([t["step_index"] for t in traces], [2, 3])
+        self.assertEqual([t["event_type"] for t in traces], ["init_zone", "rezone"])
+        # 初始 plan 精确绑定到它真正触发的 skip 步，而不是补定区/后续 rezone。
+        self.assertEqual(ep["meta"]["plan_trace"]["bar_index"], 5)
+        self.assertEqual(ep["meta"]["plan_trace"]["step_index"], 0)
+        self.assertEqual(ep["meta"]["plan_trace"]["event_type"], "skip")
+
+    def test_chart_price_unit_and_by_split_decider(self) -> None:
+        out = _HarnessCase._run(self, episode_id="ashare_train_priceunit")
+        self.assertIsNotNone(out["ep"])
+        saved = json.loads(
+            (out["ep_dir"] / "ashare_train_priceunit.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(saved["meta"]["chart"]["price_unit"], "real")
+
+        ep_dir = self.tmp_dir / "split_decider_eps"
+        cards_dir = self.tmp_dir / "split_decider_cards"
+        sel_dir = self.tmp_dir / "split_decider_sel"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (split, decider) in enumerate((
+            ("train", "ai"), ("train", "dummy"), ("test", "ai"),
+        )):
+            (ep_dir / f"ep_{idx}.json").write_text(json.dumps({
+                "episode_id": f"ep_{idx}",
+                "net_R": 0.1,
+                "steps": [{
+                    "bar_index": 1,
+                    "decision": {"action": "filled"},
+                }],
+                "meta": {"split": split, "decider": decider},
+            }), encoding="utf-8")
+        summary = BT.update_summary_json(
+            ep_dir, ep_dir / "summary.json", cards_dir, sel_dir,
+        )
+        self.assertEqual(
+            sorted(summary["by_split_decider"]),
+            ["test_ai", "train_ai", "train_dummy"],
+        )
+        self.assertEqual(summary["by_split_decider"]["train_ai"]["episodes"], 1)
+
+    def test_selector_failure_is_counted_and_not_silently_skipped(self) -> None:
+        class _FailedSelector:
+            def select(self, pool, cards_text=""):
+                return {
+                    "select": "skip",
+                    "status": "llm_error",
+                    "thesis": "模型调用失败",
+                    "error_detail": "boom",
+                    "prompt_audit": {"ok": True, "leaks": []},
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0},
+                }
+
+        out = _HarnessCase._run(
+            self, episode_id="ashare_train_selfail", selector=_FailedSelector(),
+        )
+        self.assertIsNone(out["ep"])
+        self.assertEqual(out["status"].get("status"), "selector_error")
+        self.assertEqual(out["status"].get("errors"), 1)
+        self.assertIn("boom", out["status"].get("last_error", ""))
+        skips = self.tmp_dir / "episodes_ashare_train_selfail" / "selection_skips.jsonl"
+        self.assertTrue(skips.exists())
+        self.assertIn("llm_error", skips.read_text(encoding="utf-8"))
+
+    def test_batch_selector_error_is_not_marked_completed(self) -> None:
+        dates = _weekdays(2023, 1, 2, 100)
+        ep_dir = self.tmp_dir / "batch_selector_error"
+        calls: list[int] = []
+
+        class _FixedRandom:
+            def __init__(self, seed=None):
+                pass
+
+            def choice(self, seq):
+                return seq[0]
+
+        def _fake_ep(cache, as_of, **kwargs):
+            calls.append(int(as_of))
+            status = kwargs.get("status_out")
+            if status is not None:
+                status["status"] = "selector_error"
+                status["errors"] = 1
+                status["last_error"] = "selector llm_error: boom"
+            return None
+
+        cache = _HarnessCache(dates, _make_df60(dates))
+        with patch.object(BT, "AShareCache", return_value=cache), \
+                patch.object(BT, "EPISODES_DIR", ep_dir), \
+                patch.object(BT, "update_summary_json", return_value={}), \
+                patch.object(BT.random, "Random", _FixedRandom), \
+                patch.object(BT, "run_ashare_episode", side_effect=_fake_ep):
+            res = BT.run_backtest_batch("train", 1, "dummy", seed=1, no_sync=True)
+
+        self.assertEqual(res["completed"], 0)
+        self.assertEqual(res["errors"], 20)
+        self.assertEqual(res["attempted"], 20)
+        self.assertIn("boom", res["last_error"] or "")
+        # 同一截面反复失败，证明确实没有被误标为 completed 而跳过。
+        self.assertEqual(len(calls), 20)
+        self.assertEqual(len(set(calls)), 1)
+
+    def test_stop_event_is_honored_before_selection(self) -> None:
+        import threading
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            _HarnessCase._run(
+                self, episode_id="ashare_train_stop", stop_event=stop,
+            )
+
+    def test_offline_trading_calendar_gap_marks_data_missing(self) -> None:
+        dates = _weekdays(2023, 11, 1, 40)
+        sparse = _make_df60(dates[:10])   # 只有 10/40 天，覆盖不足
+        out = _HarnessCase._run(
+            self,
+            episode_id="ashare_train_gap",
+            trading_dates=dates,
+            df60=sparse,
+        )
+        self.assertIsNone(out["ep"])
+        self.assertEqual(out["status"].get("status"), "data_missing")
+        self.assertIn("覆盖不足", out["status"].get("data_missing_reason", ""))
+
+    def test_trading_card_failure_does_not_skip_selection_card(self) -> None:
+        with patch.object(
+            BT, "_save_ashare_trading_cards",
+            side_effect=RuntimeError("compress boom"),
+        ):
+            out = _HarnessCase._run(self, episode_id="ashare_train_cardsplit")
+        self.assertIsNotNone(out["ep"])
+        cards = SelectionCardStore(out["sel_dir"]).load_cards()
+        self.assertEqual(len(cards), 1)
+
+    # ------------------------------------------------------------------
+    # P0-1：OS 级跨进程锁 + JSON/CSV 补齐
+    # ------------------------------------------------------------------
+    def test_os_lock_is_handle_based_and_never_deletes_lock_file(self) -> None:
+        ep_dir = self.tmp_dir / "os_lock_episodes"
+        first = BT.acquire_run_lock(ep_dir, timeout=0)
+        self.assertIsNotNone(first)
+        lock_path = ep_dir / BT.ASHARE_RUN_LOCK_NAME
+        self.assertTrue(lock_path.exists())
+        # 进程仍存活时，即使 mtime 人为改成极旧，也绝不能被“超时抢锁”。
+        try:
+            old = time.time() - 10 * BT.RUN_LOCK_STALE_SEC
+            os.utime(lock_path, (old, old))
+            self.assertTrue(BT.ashare_run_lock_held(ep_dir))
+            self.assertIsNone(BT.acquire_run_lock(ep_dir, timeout=0.15))
+        finally:
+            first.release()
+        # release 只解锁/关闭自己的句柄，锁文件保留；文件存在 ≠ 仍被持有。
+        self.assertTrue(lock_path.exists())
+        self.assertFalse(BT.ashare_run_lock_held(ep_dir))
+        second = BT.acquire_run_lock(ep_dir, timeout=0)
+        self.assertIsNotNone(second)
+        second.release()
+        self.assertTrue(lock_path.exists())
+
+    def test_update_summary_backfills_missing_episode_csv_rows(self) -> None:
+        import csv as _csv
+
+        ep_dir = self.tmp_dir / "backfill_eps"
+        cards_dir = self.tmp_dir / "backfill_cards"
+        sel_dir = self.tmp_dir / "backfill_sel"
+        ep_dir.mkdir(parents=True)
+
+        def _ep(ep_id: str, net: float) -> dict:
+            return {
+                "episode_id": ep_id,
+                "cycle": "震荡区间",
+                "upper": 10.0, "lower": 8.0, "atr": 0.5,
+                "outcome": "止盈", "gross_R": net, "cost_R": 0.1,
+                "net_R": net, "result_R": net,
+                "steps": [],
+                "meta": {"split": "train", "as_of_date": 20240102,
+                         "decider": "dummy", "audit": {"passed": True}},
+            }
+
+        a = _ep("ep_a", 0.5)
+        b = _ep("ep_b", -0.2)
+        (ep_dir / "ep_a.json").write_text(json.dumps(a), encoding="utf-8")
+        # 模拟“JSON 已落盘、CSV 尚未写入”就中断：CSV 里只有 A。
+        BT._append_episode_csv(a, ep_dir / "episodes.csv")
+        (ep_dir / "ep_b.json").write_text(json.dumps(b), encoding="utf-8")
+        # 复制同 ID 的 JSON 也只能得到一行。
+        (ep_dir / "ep_a_copy.json").write_text(json.dumps(a), encoding="utf-8")
+        BT.update_summary_json(ep_dir, ep_dir / "summary.json", cards_dir, sel_dir)
+        with (ep_dir / "episodes.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+            rows = list(_csv.DictReader(fh))
+        self.assertEqual([r["episode_id"] for r in rows], ["ep_a", "ep_b"])
+        # 再跑一次仍然幂等，不重复、不生成临时垃圾。
+        BT.update_summary_json(ep_dir, ep_dir / "summary.json", cards_dir, sel_dir)
+        with (ep_dir / "episodes.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+            rows2 = list(_csv.DictReader(fh))
+        self.assertEqual([r["episode_id"] for r in rows2], ["ep_a", "ep_b"])
+        self.assertEqual(
+            [p.name for p in ep_dir.iterdir() if p.name.endswith(".tmp")], [],
+        )
+
+    def test_backfill_rejects_invalid_json_before_deduplicating(self) -> None:
+        import csv
+
+        ep_dir = self.tmp_dir / "invalid_csv"
+        ep_dir.mkdir()
+        csv_path = ep_dir / "episodes.csv"
+        b = {"episode_id": "ep_b", "steps": [], "meta": {}, "upper": 10.0, "net_R": -0.2}
+        (ep_dir / "a.json").write_text(json.dumps(b), encoding="utf-8")
+        invalid = {
+            "phantom": {"episode_id": "phantom"},
+            "bad_steps": dict(b, episode_id="bad_steps", steps={}),
+            "bad_meta": dict(b, episode_id="bad_meta", meta=[]),
+            "bad_id": dict(b, episode_id=123),
+            "blank_id": dict(b, episode_id="  "),
+            "bad_num": dict(b, episode_id="bad_num", net_R=float("inf")),
+            "bad_eval": dict(b, episode_id="bad_eval", meta={"forward_eval": {"excess_5d": "bad"}}),
+            "z_bad_duplicate": dict(b, upper="bad"),
+        }
+        for name, payload in invalid.items():
+            (ep_dir / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        self.assertEqual(BT._backfill_episode_csv(ep_dir, csv_path), 1)
+        self.assertEqual(BT._backfill_episode_csv(ep_dir, csv_path), 0)
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual([row["episode_id"] for row in rows], ["ep_b"])
+        self.assertEqual(float(rows[0]["upper"]), 10.0)
+        self.assertEqual(float(rows[0]["net_R"]), -0.2)
+
+    # ------------------------------------------------------------------
+    # P0-3：多次 skip + init_zone + rezone 的 trace 精确绑定
+    # ------------------------------------------------------------------
+    def test_plan_trace_binding_uses_complete_skip_init_rezone_sequence(self) -> None:
+        ep = {
+            "steps": [
+                {"event": "skip", "bar_index": 19},
+                {"event": "init_zone", "bar_index": 25},
+                {"event": "skip", "bar_index": 32},
+                {"event": "rezone", "bar_index": 41},
+                {"event": "skip", "bar_index": 47},
+                {"bar_index": 48, "decision": {"action": "hold"}},
+            ],
+            "meta": {
+                "plan_trace": {"user": "t0"},
+                "rezone_traces": [
+                    {"user": "t1"}, {"user": "t2"},
+                    {"user": "t3"}, {"user": "t4"},
+                ],
+            },
+        }
+        BT._attach_rezone_trace_bar_indices(ep)
+        all_traces = [ep["meta"]["plan_trace"], *ep["meta"]["rezone_traces"]]
+        self.assertEqual([t["bar_index"] for t in all_traces], [19, 25, 32, 41, 47])
+        self.assertEqual([t["step_index"] for t in all_traces], [0, 1, 2, 3, 4])
+        self.assertEqual(
+            [t["event_type"] for t in all_traces],
+            ["skip", "init_zone", "skip", "rezone", "skip"],
+        )
+
+    # ------------------------------------------------------------------
+    # P1-1-offline：离线严格覆盖复用 has_60m_coverage
+    # ------------------------------------------------------------------
+    def test_offline_coverage_uses_strict_cache_method_when_calendar_exists(self) -> None:
+        dates = _weekdays(2023, 11, 1, 8)
+        frame = _make_df60(dates)
+
+        class _StrictCache:
+            def __init__(self, ok: bool) -> None:
+                self.ok = ok
+                self.calls: list[tuple] = []
+
+            def get_trading_dates(self, lo, hi):
+                return [d for d in dates if lo <= d <= hi]
+
+            def has_60m_coverage(self, code, begin, end, trading_dates=None):
+                self.calls.append((code, begin, end, list(trading_dates or [])))
+                return self.ok
+
+        strict = _StrictCache(False)
+        ok, reason = BT._offline_60m_coverage_ok(
+            strict, "600001.SH", dates[0], dates[-1], dates, frame,
+        )
+        self.assertFalse(ok)
+        self.assertIn("严格覆盖不足", reason)
+        self.assertEqual(len(strict.calls), 1)
+        self.assertEqual(strict.calls[0][3], dates)
+
+        # 没有 calendar 数据的合成 cache 仍兼容旧的回退校验。
+        class _NoCalendar:
+            def get_trading_dates(self, lo, hi):
+                return []
+
+        ok2, _ = BT._offline_60m_coverage_ok(
+            _NoCalendar(), "600001.SH", dates[0], dates[-1], dates, frame,
+        )
+        self.assertTrue(ok2)
+
+    # ------------------------------------------------------------------
+    # P1-3：真实元价区间必须先归一化再算 zone_pos
+    # ------------------------------------------------------------------
+    def test_card_provider_normalizes_real_zone_before_zone_pos(self) -> None:
+        anonymizer = EpisodeAnonymizer(
+            alias="S01", sector_name="银行", real_code="600001.SH",
+            real_name="示例股份", anchor_close=10.0,
+            anchor_trade_date=20240102,
+        )
+        real_zone = {"upper": 11.0, "lower": 9.0, "price_unit": "real"}
+        zone = BT._normalize_card_zone(real_zone, anonymizer)
+        self.assertIsNotNone(zone)
+        self.assertAlmostEqual(zone["upper"], 110.0)
+        self.assertAlmostEqual(zone["lower"], 90.0)
+        # 真实区间原对象保持真实价，供回放/step.extra[pre_zone] 使用。
+        self.assertEqual(real_zone, {"upper": 11.0, "lower": 9.0, "price_unit": "real"})
+
+        win = pd.DataFrame({
+            "close": [100.0], "high": [101.0], "low": [99.0],
+            "ema20": [100.0], "atr": [1.0], "volume": [1000.0],
+        })
+        ctx = BT.extract_ashare_card_context(win, None, zone=zone)
+        self.assertAlmostEqual(ctx["zone_pos"], 0.5)
+
+        # 抽卡区间统一入口：真实 pre_zone 先归一化，绝不直接交给归一化行情。
+        provider_zone = BT._card_provider_zone(
+            real_zone, None, win, anonymizer,
+        )
+        self.assertAlmostEqual(provider_zone["upper"], 110.0)
+        self.assertAlmostEqual(provider_zone["lower"], 90.0)
+
+    # ------------------------------------------------------------------
+    # P1-4-cfg：完整模型配置快照 + 只配置 key/base 也不串全局
+    # ------------------------------------------------------------------
+    def test_model_config_snapshot_fills_defaults_without_global_leak(self) -> None:
+        from sim import llm
+
+        cfg_file = self.tmp_dir / ".ashare_model_cfg_key_only.json"
+        cfg_file.write_text(json.dumps({"key": "sk-ashare"}), encoding="utf-8")
+        legacy_base = BT._normalize_model_base(llm._LEGACY_BASE)
+        with patch.object(BT, "ASHARE_MODEL_CFG_FILE", cfg_file), \
+                patch.multiple(
+                    llm,
+                    OVERRIDE_BASE="https://global.example/v1",
+                    OVERRIDE_MODEL="global-model",
+                    OVERRIDE_KEY="sk-global",
+                ):
+            snap = BT._ashare_model_config_snapshot()
+            self.assertEqual(snap["base"], legacy_base)
+            self.assertEqual(snap["model"], llm._LEGACY_MODEL)
+            self.assertEqual(snap["key"], "sk-ashare")
+            with BT._ashare_model_scope(snap):
+                self.assertEqual(llm._base(), legacy_base)
+                self.assertEqual(llm._model(), llm._LEGACY_MODEL)
+                self.assertEqual(llm._key(legacy_base), "sk-ashare")
+            self.assertIsNone(BT._ASHARE_MODEL_CFG_CTX.get())
+
+        cfg_file2 = self.tmp_dir / ".ashare_model_cfg_base_only.json"
+        cfg_file2.write_text(
+            json.dumps({"base": "https://ashare.example/v1"}), encoding="utf-8",
+        )
+        with patch.object(BT, "ASHARE_MODEL_CFG_FILE", cfg_file2), \
+                patch.multiple(
+                    llm,
+                    OVERRIDE_BASE="https://global.example/v1",
+                    OVERRIDE_MODEL="global-model",
+                    OVERRIDE_KEY="sk-global",
+                ):
+            snap2 = BT._ashare_model_config_snapshot()
+            self.assertEqual(snap2["base"], "https://ashare.example/v1")
+            self.assertEqual(snap2["model"], llm.MODEL)
+            self.assertEqual(snap2["key"], "")
+            with BT._ashare_model_scope(snap2):
+                self.assertEqual(llm._model(), llm.MODEL)
+
+    def test_batch_without_ashare_config_pins_effective_model(self) -> None:
+        from sim import llm
+
+        def model():
+            return llm._base(), llm._model(), llm._key(llm._base())
+
+        original = ("https://first.example/v1", "first-model", "first-key")
+        replacement = ("https://second.example/v1", "second-model", "second-key")
+
+        def batch_impl(*args, **kwargs):
+            self.assertEqual(model(), original)
+            llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY = replacement
+            for _ in range(2):
+                with BT._ashare_model_scope():
+                    self.assertEqual(model(), original)
+            return {"completed": 2}
+
+        cfg = self.tmp_dir / ".ashare_model_cfg.json"
+        cache = MagicMock()
+        with patch.object(BT, "ASHARE_MODEL_CFG_FILE", cfg), \
+                patch.object(BT, "EPISODES_DIR", self.tmp_dir / "model_batch"), \
+                patch.object(BT, "AShareCache", return_value=cache), \
+                patch.object(BT, "_run_backtest_batch_impl", side_effect=batch_impl), \
+                patch.multiple(llm, **dict(zip(("OVERRIDE_BASE", "OVERRIDE_MODEL", "OVERRIDE_KEY"), original))):
+            self.assertEqual(BT.run_backtest_batch("train", 2, no_sync=True), {"completed": 2})
+            self.assertEqual(model(), replacement)
+        cache.close.assert_called_once()
+
+    # ------------------------------------------------------------------
+    # P1-5：终态直接消费 terminal_status，open_unsellable 不再误标已平仓
+    # ------------------------------------------------------------------
+    def test_terminal_position_display_honors_open_unsellable(self) -> None:
+        status, pct, summary = BT._terminal_position_display(
+            "open_unsellable", "跌停无法卖出", -0.2,
+        )
+        self.assertEqual(status, "unsellable")
+        self.assertEqual(pct, 100)
+        self.assertIn("持仓不可卖", summary)
+        self.assertNotIn("已平仓", summary)
+        status2, pct2, summary2 = BT._terminal_position_display(
+            "unfilled", "未成交超时", None,
+        )
+        self.assertEqual((status2, pct2), ("flat", 0))
+        self.assertIn("未成交结束", summary2)
+        self.assertNotIn("已平仓", BT._terminal_position_display("", "完成", None)[2])
+        status3, _, summary3 = BT._terminal_position_display(
+            "exited", "止盈", 1.2,
+        )
+        self.assertEqual(status3, "closed")
+        self.assertIn("已平仓", summary3)
 
 
 if __name__ == "__main__":

@@ -153,6 +153,56 @@ def _get_limit_down(bar: Any) -> float | None:
     return None
 
 
+def _flat_ohlc(bar: Any) -> tuple[bool, float | None, float | None]:
+    """平价一字板（open==high==low==close）判定；返回 (是否平价, 收盘价, 昨收)。"""
+    bar_open = _get_float(bar, "open")
+    bar_high = _get_float(bar, "high")
+    bar_low = _get_float(bar, "low")
+    bar_close = _get_float(bar, "close")
+    if not all(v is not None for v in (bar_open, bar_high, bar_low, bar_close)):
+        return False, bar_close, _get_float(bar, "pre_close")
+    flat = (
+        abs(bar_open - bar_high) < 1e-6
+        and abs(bar_high - bar_low) < 1e-6
+        and abs(bar_low - bar_close) < 1e-6
+    )
+    return flat, bar_close, _get_float(bar, "pre_close")
+
+
+def _st_flag(bar: Any) -> bool | None:
+    """三态解析 ST 标记：True=ST，False=确认非 ST，None=未知/缺值。
+
+    平价板缺涨跌停价时，未知 ST 状态必须按 5% 更保守的阈值 fail-closed，
+    不能当成普通主板 10% 放行。
+    """
+    raw = _get_field(bar, "is_st", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, float) and math.isnan(raw):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("1", "1.0", "true", "yes", "y", "t"):
+            return True
+        if text in ("0", "0.0", "false", "no", "n", "f"):
+            return False
+        return None
+    try:
+        st_val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(st_val):
+        return None
+    return st_val != 0.0
+
+
+def _is_st_bar(bar: Any) -> bool:
+    """兼容旧调用：未知 ST 状态按非 ST 返回（阈值判断请用 _st_flag）。"""
+    return _st_flag(bar) is True
+
+
 class AShareRules:
     """A 股主板现货撮合与风控规则适配器。"""
     long_only: bool = True
@@ -254,17 +304,9 @@ class AShareRules:
                     # 有昨收也不代表安全：平价且接近涨停价仍是买不进的一字板。
                     # ST 主板 5% 涨停、普通主板 10% 涨停，统一留 0.5% 容差。
                     gain = bar_close / pre_close - 1.0
-                    is_st_raw = _get_field(bar, "is_st", False)
-                    try:
-                        if isinstance(is_st_raw, str):
-                            is_st = is_st_raw.strip().lower() in ("1", "1.0", "true")
-                        else:
-                            st_val = float(is_st_raw)
-                            is_st = math.isfinite(st_val) and st_val != 0.0
-                    except (TypeError, ValueError, OverflowError):
-                        is_st = False
-                    threshold = 0.045 if is_st else 0.095
-                    if gain >= threshold:
+                    # is_st 未知时按 ST 5% 保守判定，绝不把未知状态当普通股放行。
+                    threshold = 0.095 if _st_flag(bar) is False else 0.045
+                    if gain >= threshold - 1e-9:
                         return True, "疑似一字涨停无法买入"
         return False, ""
 
@@ -282,6 +324,18 @@ class AShareRules:
             if bar_open is not None and bar_high is not None:
                 if bar_open <= lo_lim + 1e-6 and bar_high <= lo_lim + 1e-6:
                     return True, "跌停无法卖出"
+        else:
+            # 缺跌停价时与买入平价一字板对称 fail-closed：平价且无昨收无法证明
+            # 不是一字跌停；有昨收则按 -9.5%/-4.5%(ST) 阈值判断。
+            flat, bar_close, pre_close = _flat_ohlc(bar)
+            if flat:
+                if pre_close is None or pre_close <= 0.0:
+                    return True, "平价一字板且缺跌停价/昨收，无法证明可卖出"
+                gain = bar_close / pre_close - 1.0
+                # 已知非 ST 用 -9.5%；ST 或未知状态都按 -4.5% 保守拦截。
+                threshold = 0.095 if _st_flag(bar) is False else 0.045
+                if gain <= -(threshold - 1e-9):
+                    return True, "疑似一字跌停无法卖出"
         return False, ""
 
     def is_close_sell_blocked(self, bar: Any) -> tuple[bool, str]:

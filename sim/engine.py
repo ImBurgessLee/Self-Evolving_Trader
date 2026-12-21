@@ -180,6 +180,9 @@ class Episode:
     cost_R: float | None = None
     net_R: float | None = None
     cost_bps: dict = field(default_factory=dict)
+    # 终态：exited（已成交出场）/ unfilled（从未成交超时或结束）/ open_unsellable
+    # （仍持仓但 T+1/跌停/末尾坏棒导致不可卖）。未终结时为空串。
+    terminal_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -478,6 +481,7 @@ class EpisodeRunner:
         self._bars = []
         self._invalid_bar_events: list[dict] = []
         self._last_sell_block = ""
+        self._last_bar_invalid = False
         self.decider = decider
         self.use_ticks = use_ticks
         self.episode_id = episode_id
@@ -518,11 +522,8 @@ class EpisodeRunner:
     def _after_plan(self, df: pd.DataFrame, last_idx: int):
         nxt = last_idx + 1
         last_bar_time = int(df["time"].iloc[last_idx]) + self.base_tf_sec
-        skip_event = {
-            "event": "skip", "from_bar": int(nxt), "n": int(self.plan.skip),
-            "to_bar": int(nxt + self.plan.skip), "reason": self.plan.reason,
-            "t": last_bar_time,
-        }
+        skip_event = self._skip_event(
+            last_idx, nxt, int(self.plan.skip), self.plan.reason, last_bar_time)
         if self.plan.skip > 0 and self.skip_count < C.MAX_SKIP:
             self.skip_count += 1
             self.skip_left = int(self.plan.skip)
@@ -533,12 +534,16 @@ class EpisodeRunner:
             return
         if self.plan.skip > 0:      # 跳满 MAX_SKIP 次还在说跳 -> 作废
             if self.ep is not None:
+                self.ep.steps.append(skip_event)
                 self._finish("多次跳过无机会")
                 return
-            row = df.iloc[min(nxt, len(df) - 1)]
-            self._make_ep(nxt, int(row["time"]), float(row["atr"]))
+            # 只使用最后已观察到的这一根，绝不超前读取下一根建局。
+            row_idx = last_idx
+            row = df.iloc[row_idx]
+            self._make_ep(row_idx, int(row["time"]), float(row["atr"]))
             self.ep.outcome = "多次跳过无机会"
-            self.ep.steps.append(self._zone_event(int(row["time"])))
+            self.ep.terminal_status = "unfilled"
+            self.ep.steps.append(self._zone_event(int(row["time"]), bar_index=row_idx))
             self.done = True
             return
         if self.ep is not None:
@@ -560,6 +565,7 @@ class EpisodeRunner:
                 "upper": self.plan.upper, "lower": self.plan.lower,
                 "cycle": self.plan.cycle, "reason": self.plan.reason,
                 "count": self.rezone_count, "t": last_bar_time,
+                "zone": self._zone_snapshot(),
             })
             return
         self.active = True          # 区间在下一根到来时激活
@@ -578,9 +584,66 @@ class EpisodeRunner:
         self.ep.steps.extend(self.skip_events)
         self.ep.steps.extend(self._invalid_bar_events)
 
-    def _zone_event(self, t: int) -> dict:
-        return {"event": "init_zone", "upper": self.plan.upper, "lower": self.plan.lower,
-                "cycle": self.plan.cycle, "reason": self.plan.reason, "t": t}
+    def _zone_snapshot(self) -> dict:
+        """当前有效区间的完整快照；跳过计划缺价时回落到本局已建立的区间。"""
+        plan = self.plan
+        upper = _safe_finite_float(getattr(plan, "upper", None))
+        lower = _safe_finite_float(getattr(plan, "lower", None))
+        cycle = getattr(plan, "cycle", "") if plan is not None else ""
+        reason = getattr(plan, "reason", "") if plan is not None else ""
+        atr = _safe_finite_float(self.atr)
+        if (upper is None or lower is None or upper <= 0.0 or lower <= 0.0
+                or upper <= lower):
+            if self.ep is not None:
+                upper = _safe_finite_float(getattr(self.ep, "upper", None))
+                lower = _safe_finite_float(getattr(self.ep, "lower", None))
+                cycle = cycle or getattr(self.ep, "cycle", "")
+                atr = atr if atr is not None else _safe_finite_float(
+                    getattr(self.ep, "atr", None))
+                reason = reason or getattr(self.ep, "zone_plan_reason", "")
+        if upper is None or upper <= 0.0:
+            upper = 0.0
+        if lower is None or lower <= 0.0:
+            lower = 0.0
+        half = C.ATR_MULT * atr if atr is not None and atr > 0.0 else 0.0
+
+        def _band(raw, center: float) -> list[float]:
+            try:
+                lo, hi = float(raw[0]), float(raw[1])
+            except (TypeError, ValueError, IndexError, OverflowError):
+                lo = hi = None
+            if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi) and lo <= hi:
+                return [lo, hi]
+            if center > 0.0 and half > 0.0:
+                return [center - half, center + half]
+            return [0.0, 0.0]
+
+        return {
+            "upper": float(upper),
+            "lower": float(lower),
+            "upper_band": _band(self.upper_band, float(upper)),
+            "lower_band": _band(self.lower_band, float(lower)),
+            "atr": float(atr) if atr is not None and atr > 0.0 else 0.0,
+            "cycle": str(cycle or ""),
+            "reason": str(reason or ""),
+        }
+
+    def _skip_event(self, trigger_index: int, from_bar: int, n: int,
+                    reason: str, t: int) -> dict:
+        return {
+            "event": "skip", "bar_index": int(trigger_index),
+            "from_bar": int(from_bar), "n": int(n),
+            "to_bar": int(from_bar + n), "reason": reason,
+            "t": t, "zone": self._zone_snapshot(),
+        }
+
+    def _zone_event(self, t: int, *, bar_index: int | None = None) -> dict:
+        event = {"event": "init_zone", "upper": self.plan.upper, "lower": self.plan.lower,
+                 "cycle": self.plan.cycle, "reason": self.plan.reason, "t": t,
+                 "zone": self._zone_snapshot()}
+        if bar_index is not None:
+            event["bar_index"] = int(bar_index)
+        return event
 
     def _finish(self, outcome: str, *, exit_px: float | None = None):
         self.ep.outcome = outcome
@@ -589,6 +652,12 @@ class EpisodeRunner:
             self.ep.gross_R = _final_R(st.position, exit_px, st.risk, outcome)
             self.ep.cost_R = self.costs.cost_R(st.position, exit_px, st.risk)
             self.ep.result_R = self.ep.net_R = self.ep.gross_R - self.ep.cost_R
+            self.ep.terminal_status = "exited"
+        elif self.state.position is not None:
+            # 仍持仓却无法按可证明的价格平仓：标记不可卖，绝不伪造已实现收益。
+            self.ep.terminal_status = "open_unsellable"
+        else:
+            self.ep.terminal_status = "unfilled"
         self.done = True
         if self.state.position is None or exit_px is not None:
             self._review_actions()
@@ -748,10 +817,11 @@ class EpisodeRunner:
                 try:
                     locked = self.market_rules.is_locked_t1(pos, last_bar)
                     sell_blocked = self.market_rules.is_sell_blocked(last_bar)[0]
+                    close_blocked = self._close_sell_blocked(last_bar)
                 except Exception:
                     # 规则异常无法证明可卖 -> fail-closed，不伪造已实现平仓。
-                    locked = sell_blocked = True
-                if locked or sell_blocked:
+                    locked = sell_blocked = close_blocked = True
+                if locked or sell_blocked or close_blocked:
                     return None
             px = _safe_finite_float(
                 bars[-1].get('close') if hasattr(bars[-1], 'get') else bars[-1]['close']
@@ -876,15 +946,12 @@ class EpisodeRunner:
             include_trigger=self.market_rules is not None)
         if new_plan.skip > 0:
             # 绝不把区间改写成 (0, 0)：进入跳过模式，等跳过期结束后重新规划。
+            self.ep.steps.append(self._skip_event(
+                j, j + 1, int(new_plan.skip), new_plan.reason, bar_time))
             if self.skip_count < C.MAX_SKIP:
                 self.skip_count += 1
                 self.skip_left = int(new_plan.skip)
                 self.engaged = False
-                self.ep.steps.append({
-                    "event": "skip", "from_bar": int(j + 1), "n": int(new_plan.skip),
-                    "to_bar": int(j + 1 + new_plan.skip), "reason": new_plan.reason,
-                    "t": bar_time,
-                })
                 return
             self._finish("多次跳过无机会")
             return
@@ -893,7 +960,8 @@ class EpisodeRunner:
         self.ep.steps.append({"event": "rezone", "bar_index": int(j),
                               "upper": self.plan.upper, "lower": self.plan.lower,
                               "cycle": self.plan.cycle, "reason": self.plan.reason,
-                              "count": self.rezone_count, "t": bar_time})
+                              "count": self.rezone_count, "t": bar_time,
+                              "zone": self._zone_snapshot()})
 
     def _record_invalid_bar(self, j, bar, reason: str):
         """Record a fail-closed skip for an invalid OHLC bar without raising."""
@@ -956,18 +1024,21 @@ class EpisodeRunner:
         if invalid_reason is None and bar is not rec_bar:
             invalid_reason = _bar_invalid_reason(bar)
         if invalid_reason is not None:
+            self._last_bar_invalid = True
             self._record_invalid_bar(j, rec_bar, invalid_reason)
             return self.done
+        self._last_bar_invalid = False
         bar_rec = {k: rec_bar[k] for k in ('time', 'open', 'high', 'low', 'close')}
         for opt_k in ('trade_date', 'close_time', 'limit_up', 'limit_down',
-                      'high_limited', 'low_limited', 'is_suspended', 'volume', 'tick_volume'):
+                      'high_limited', 'low_limited', 'pre_close', 'is_st',
+                      'is_suspended', 'volume', 'tick_volume'):
             if opt_k in rec_bar:
                 bar_rec[opt_k] = rec_bar[opt_k]
         self._bars.append(_bar_record(bar_rec))
         bar_time = int(bar["time"])
         if self.ep is None:         # 激活后的第一根：建局，画区间
             self._make_ep(j, bar_time, float(closed_bar["atr"]))
-            self.ep.steps.append(self._zone_event(bar_time))
+            self.ep.steps.append(self._zone_event(bar_time, bar_index=j))
         self._last_sell_block = ""
         if not passive or self.state.position or self.state.pending:
             self._process(df, j, bar, bar_time, passive=passive, already_filled=already_filled)
@@ -1127,10 +1198,12 @@ class EpisodeRunner:
             return
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - self.context_bars + 1):j + 1].reset_index(drop=True)
+        # 决策前区间快照：抽卡/回放要能区分“决策前”和“决策后重画”的区间。
+        pre_zone = self._zone_snapshot()
         dec = self.decider.decide(ctx, st)
-        self.commit_decision(df, j, dec)
+        self.commit_decision(df, j, dec, pre_zone=pre_zone)
 
-    def commit_decision(self, df, j, dec, *, manual=False):
+    def commit_decision(self, df, j, dec, *, manual=False, pre_zone=None):
         """手动和自动共用同一个动作入口。手动决策不重复撮合、计时或推进跳过期。"""
         if not self.active or self.done or self.skip_left:
             return False
@@ -1156,11 +1229,13 @@ class EpisodeRunner:
             return False
         if self.ep is None:
             self._make_ep(j, int(bar['time']), float(bar['atr']))
-            self.ep.steps.append(self._zone_event(int(bar['time'])))
+            self.ep.steps.append(self._zone_event(int(bar['time']), bar_index=j))
         if any(s.get('bar_index') == j and 'decision' in s for s in reversed(self.ep.steps)):
             return False
         st = self.state
         before = deepcopy(st)
+        if pre_zone is None:
+            pre_zone = self._zone_snapshot()
         _apply_decision(dec, st, market_rules=self.market_rules, current_bar=bar)
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
@@ -1173,9 +1248,8 @@ class EpisodeRunner:
             and before != st
         )
         step_extra = {
-            "zone": {"upper": self.plan.upper, "lower": self.plan.lower,
-                     "upper_band": list(self.upper_band),
-                     "lower_band": list(self.lower_band)},
+            "pre_zone": pre_zone,
+            "zone": self._zone_snapshot(),
             "trace": trace, "manual": manual, "applied": before != st,
             "reverse_exit": reverse_exit,
         }
@@ -1238,6 +1312,10 @@ class EpisodeRunner:
             return
         if self.ep is None:
             return
+        if self._last_bar_invalid and self.state.position is not None:
+            # 最后接收的一根 K 线是坏棒：不能倒回 _bars[-1] 用旧收盘价强平记收益。
+            self._finish("数据结束未平仓(不可卖)", exit_px=None)
+            return
         if self.state.position is not None and self._bars:
             last_bar = self._bars[-1]
             if self.market_rules is not None:
@@ -1294,6 +1372,8 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
             on_step({
                 "event": event,
                 "bar_index": int(bar_idx),
+                # 当前已观察到的真实 K 线索引（plan 事件为开局前最后一根）。
+                "observed_bar_index": int(bar_idx),
                 "step_num": int(r.step),
                 "max_bars": int(r.max_bars),
                 "engaged": bool(r.engaged),
@@ -1309,6 +1389,8 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
                 "steps": list(r.ep.steps) if r.ep is not None else [],
                 "new_steps": list(new_steps),
                 "outcome": r.ep.outcome if r.ep is not None else "",
+                "terminal_status": (r.ep.terminal_status
+                                    if r.ep is not None else ""),
                 "net_R": r.ep.net_R if r.ep is not None else None,
                 "gross_R": r.ep.gross_R if r.ep is not None else None,
                 "cost_R": r.ep.cost_R if r.ep is not None else None,
@@ -1378,7 +1460,7 @@ def _bar_trade_date(bar) -> int | None:
 
 _BAR_META_KEYS = (
     "trade_date", "close_time", "limit_up", "limit_down", "high_limited",
-    "low_limited", "is_suspended", "volume", "tick_volume",
+    "low_limited", "pre_close", "is_st", "is_suspended", "volume", "tick_volume",
 )
 
 
@@ -1398,6 +1480,43 @@ def _bar_record(bar) -> dict:
         # 缺失值也必须保留：下游 AShareRules 靠 volume=None 判不可成交（fail-closed）。
         rec[opt] = val
     return rec
+
+
+def _round_ashare_order(side: str, entry: float, sl: float,
+                        tp1: float, tp2: float):
+    """A 股：enforce 后按 0.01 取整并复验，必要时在 tick 档位内微调止损。
+
+    返回 (sl, entry, tp1, tp2)；找不到满足 sl>0、sl<entry<tp1<=tp2 且
+    盈亏比仍在 [RR_MIN, RR_MAX] 的档位时返回 None（调用方拒单）。
+    """
+    from ashare.calendar import round_price
+    from . import rules as _rules
+
+    try:
+        e = round_price(entry)
+        s = round_price(sl)
+        t1 = round_price(tp1)
+        t2 = round_price(tp2)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(v) for v in (e, s, t1, t2)):
+        return None
+    tick = 0.01
+    # 最多 20 个 tick 的搜索：只微调止损，不移动 entry/tp1/tp2。
+    for _ in range(20):
+        if not (s > 0.0 and s < e < t1 <= t2):
+            return None
+        risk = abs(e - s)
+        if risk <= 0.0:
+            return None
+        rr = abs(t1 - e) / risk
+        if _rules.RR_MIN - 1e-9 <= rr <= _rules.RR_MAX + 1e-9:
+            return s, e, t1, t2
+        if side == "buy":
+            s = round_price(s + tick) if rr < _rules.RR_MIN else round_price(s - tick)
+        else:
+            s = round_price(s - tick) if rr < _rules.RR_MIN else round_price(s + tick)
+    return None
 
 
 def _apply_decision(dec: BarDecision, state: EpisodeState, *, market_rules=None,
@@ -1462,14 +1581,24 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *, market_rules=None,
             sl, tp1, tp2 = rules.enforce(dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2)
         except rules.RuleError:
             return  # 非法下单 -> 当作不动
-        # enforce 可能为了修正盈亏比把止损拉到 <=0（例如 entry=100, sl=97,
-        # tp1=300 会得到 sl=-33.33）。此类负/非有限止损绝不能进入挂单。
-        if _positive_finite_number(sl) is None:
-            dec.reason = "规则修正后止损价非正/非有限，拒绝下单。" + (dec.reason or "")
-            return
-        dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
+        if market_rules is not None:
+            # A 股真实报价必须落在 0.01 元档位；取整后再复验结构与最小 RR。
+            rounded = _round_ashare_order(dec.side, dec.entry, sl, tp1, tp2)
+            if rounded is None:
+                dec.reason = ("A股规则修正后入场/止损/止盈价位无法按0.01取整并通过"
+                              "最小盈亏比复验，拒绝下单。") + (dec.reason or "")
+                return
+            sl, entry, tp1, tp2 = rounded
+        else:
+            # enforce 可能为了修正盈亏比把止损拉到 <=0（例如 entry=100, sl=97,
+            # tp1=300 会得到 sl=-33.33）。此类负/非有限止损绝不能进入挂单。
+            if _positive_finite_number(sl) is None:
+                dec.reason = "规则修正后止损价非正/非有限，拒绝下单。" + (dec.reason or "")
+                return
+            entry = dec.entry
+        dec.entry, dec.sl, dec.tp1, dec.tp2 = entry, sl, tp1, tp2  # 回写修正后的值
         kind = "stop" if a == "place_stop" else "limit"
-        state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2)
+        state.pending = Order(kind, dec.side, entry, sl, tp1, tp2)
     elif a in ("place_stop", "place_limit") and state.position is not None:
         p = state.position
         if market_rules is None and current_bar is not None:

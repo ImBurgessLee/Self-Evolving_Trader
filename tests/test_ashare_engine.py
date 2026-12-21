@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pandas as pd
 
 from sim import config as C
 from sim import labels as L
+from sim import llm as LLM
 from sim.ai_decider import AIDecider
 from sim.ashare_rules import AShareCosts, AShareRules
 from sim.engine import (
@@ -63,7 +65,8 @@ def _make_df(rows: list[dict], *, atr: float = 1.0, ema20: float = 10.0) -> pd.D
             "atr": float(r.get("atr", atr)),
             "ema20": float(r.get("ema20", ema20)),
         }
-        for k in ("trade_date", "slot", "limit_up", "limit_down", "high_limited", "low_limited", "is_suspended"):
+        for k in ("trade_date", "slot", "limit_up", "limit_down", "high_limited",
+                  "low_limited", "pre_close", "is_st", "is_suspended"):
             if k in r:
                 row[k] = r[k]
         out.append(row)
@@ -206,9 +209,9 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         self.assertTrue(blocked)
         self.assertIn("无法证明", reason)
         self.assertIsNone(rules.fill_price(order, flat_unknown))
-        # 有昨收可证明不是涨停（+5%）时不能误伤正常平价成交。
+        # 已知非 ST + 昨收可证明 +5% 不是普通主板涨停，不能误伤平价成交。
         self.assertFalse(rules.is_buy_blocked(
-            order, dict(flat_unknown, pre_close=10.0))[0])
+            order, dict(flat_unknown, pre_close=10.0, is_st=0))[0])
         # 非平价合成 bar 不受影响。
         self.assertFalse(rules.is_buy_blocked(order, {
             "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.2,
@@ -233,6 +236,51 @@ class TestAShareRulesAndEngine(unittest.TestCase):
             "pre_close": 10.0, "volume": 1000, "trade_date": 20240103,
         }
         self.assertFalse(rules.is_buy_blocked(order, normal_flat)[0])
+
+    def test_flat_bar_unknown_st_uses_conservative_5pct_threshold(self):
+        rules = AShareRules()
+        buy_order = Order("stop", "buy", entry=10.5, sl=10.0, tp1=11.0, tp2=12.0)
+        common_buy = {
+            "open": 10.5, "high": 10.5, "low": 10.5, "close": 10.5,
+            "pre_close": 10.0, "volume": 1000, "trade_date": 20240103,
+        }
+        # is_st=None（未知）必须按 ST 5% 保守判定：+5% 平价疑似一字涨停。
+        blocked, reason = rules.is_buy_blocked(
+            buy_order, dict(common_buy, is_st=None))
+        self.assertTrue(blocked)
+        self.assertIn("疑似一字涨停", reason)
+        self.assertFalse(rules.is_buy_blocked(
+            buy_order, dict(common_buy, is_st=0))[0])
+        self.assertTrue(rules.is_buy_blocked(
+            buy_order, dict(common_buy, is_st=1))[0])
+
+        # 略高于 4.5% 边界：未知 ST 拦截，确认普通股放行（10.45 恰好
+        # 卡在浮点边界上，改用 10.46 稳定验证 5% 保守阈值）。
+        edge_buy = dict(common_buy, open=10.46, high=10.46,
+                        low=10.46, close=10.46)
+        self.assertTrue(rules.is_buy_blocked(
+            buy_order, dict(edge_buy, is_st=None))[0])
+        self.assertFalse(rules.is_buy_blocked(
+            buy_order, dict(edge_buy, is_st=0))[0])
+
+        common_sell = {
+            "open": 9.5, "high": 9.5, "low": 9.5, "close": 9.5,
+            "pre_close": 10.0, "volume": 1000, "trade_date": 20240104,
+        }
+        # is_st=None 或字段缺失：-5% 平价按疑似一字跌停拦截（rules + labels）。
+        for sell_bar in (dict(common_sell, is_st=None), dict(common_sell)):
+            blocked, reason = rules.is_sell_blocked(sell_bar)
+            self.assertTrue(blocked)
+            self.assertIn("跌停", reason)
+            self.assertTrue(L._bar_not_executable(sell_bar))
+        self.assertTrue(rules.is_sell_blocked(
+            dict(common_sell, is_st=1))[0])
+        self.assertTrue(L._bar_not_executable(dict(common_sell, is_st=1)))
+
+        # 已知 is_st=0 的普通股 -5% 平价不是跌停，绝不能误伤。
+        normal_sell = dict(common_sell, is_st=0)
+        self.assertFalse(rules.is_sell_blocked(normal_sell)[0])
+        self.assertFalse(L._bar_not_executable(normal_sell))
 
     def test_enforce_negative_stop_is_rejected_without_order(self):
         # entry=100, sl=97, tp1=300 -> enforce 为锁 1.5 盈亏比会把 sl 拉到 -33.33。
@@ -569,6 +617,36 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         self.assertIsNone(runner.ep.net_R)
         self.assertIsNone(runner.ep.gross_R)
 
+    def test_bar_record_keeps_pre_close_and_is_st_for_flat_bar_sale(self):
+        # P1-2-engine: _bar_record 必须保留 pre_close / is_st，否则正常平价
+        # 棒 o=h=l=c=pre_close=10 会在 _passive_R / finish_data_end 被误判不可卖。
+        flat = {
+            "time": 1700000000, "open": 10.0, "high": 10.0,
+            "low": 10.0, "close": 10.0, "pre_close": 10.0,
+            "is_st": 0, "is_suspended": 0, "volume": 1000,
+            "trade_date": 20240104,
+        }
+        rec = _bar_record(flat)
+        self.assertEqual(rec["pre_close"], 10.0)
+        self.assertEqual(rec["is_st"], 0)
+        self.assertEqual(rec["is_suspended"], 0)
+
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []), "t_flat_meta",
+            costs=AShareCosts(), market_rules=AShareRules())
+        st = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.0, 12.0, initial_risk=1.0,
+            entry_trade_date=20240103))
+        runner.state = st
+        # pre_close 丢失时这里会因“缺跌停价/昨收”返回 None。
+        self.assertAlmostEqual(runner._passive_R(st, [dict(rec)]), 0.0)
+
+        runner.ep = Episode("t_flat_meta", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        runner._bars = [dict(rec)]
+        runner.finish_data_end()
+        self.assertEqual(runner.ep.outcome, "数据结束平仓")
+        self.assertAlmostEqual(runner.ep.gross_R, 0.0)
+
     def test_do_rezone_with_skip_enters_skip_mode_and_never_zeroes_bands(self):
         plan = ZonePlan("震荡区间", upper=11.0, lower=9.0, reason="initial")
         skip_plan = ZonePlan("震荡区间", upper=0.0, lower=0.0, reason="no setup", skip=3)
@@ -582,6 +660,7 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         runner.active = True
         df = _make_df(_warmup_rows(6, 10.0) + [
             {"open": 10.0, "high": 10.5, "low": 9.8, "close": 10.0},
+            {"open": 10.0, "high": 10.4, "low": 9.7, "close": 9.9},
         ])
 
         runner._do_rezone(df, 6, 1700000000)
@@ -597,9 +676,21 @@ class TestAShareRulesAndEngine(unittest.TestCase):
 
         # 跳满 MAX_SKIP 次还在说跳 -> 直接结束，不建新局。
         runner.skip_count = C.MAX_SKIP
-        runner._do_rezone(df, 6, 1700000000)
+        runner._do_rezone(df, 7, 1700003600)
         self.assertTrue(runner.done)
         self.assertEqual(runner.ep.outcome, "多次跳过无机会")
+        self.assertEqual(runner.ep.terminal_status, "unfilled")
+        self.assertEqual(
+            [(step["event"], step["bar_index"]) for step in runner.ep.steps],
+            [("skip", 6), ("skip", 7)],
+        )
+        from ashare.backtest import _attach_rezone_trace_bar_indices
+
+        traces = [{}, {}]
+        payload = {"steps": runner.ep.steps, "meta": {"plan_trace": {}, "rezone_traces": traces}}
+        payload["steps"] = [{"event": "init_zone", "bar_index": 5}, *payload["steps"]]
+        _attach_rezone_trace_bar_indices(payload)
+        self.assertEqual((traces[-1]["bar_index"], traces[-1]["step_index"]), (7, 2))
 
     def test_after_plan_mid_episode_skip_and_rezone(self):
         df = _make_df(_warmup_rows(12, 10.0))
@@ -629,6 +720,8 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         max_runner._after_plan(df, 10)
         self.assertTrue(max_runner.done)
         self.assertEqual(max_runner.ep.outcome, "多次跳过无机会")
+        self.assertEqual(max_runner.ep.steps[-1]["event"], "skip")
+        self.assertEqual(max_runner.ep.steps[-1]["bar_index"], 10)
 
         # 跳过期结束且新计划不跳过 -> 采用新区间并记 rezone。
         rezone_runner = _runner()
@@ -638,6 +731,42 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         self.assertEqual(rezone_runner.rezone_count, 1)
         self.assertEqual(rezone_runner.ep.steps[-1]["event"], "rezone")
         self.assertEqual(rezone_runner.upper_band, (11.25, 12.75))
+
+    def test_max_skip_init_zone_uses_last_observed_bar_without_lookahead(self):
+        rows = _warmup_rows(10, 10.0)
+        rows[7]["atr"] = 3.0
+        rows[8]["atr"] = 9.0  # 下一根绝不能被提前读取
+        df = _make_df(rows, atr=1.0)
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+            "t_skip_no_lookahead")
+        runner.plan = ZonePlan("震荡区间", upper=11.0, lower=9.0,
+                               reason="no setup", skip=2)
+        runner.skip_count = C.MAX_SKIP
+        runner._after_plan(df, 7)
+
+        self.assertTrue(runner.done)
+        self.assertEqual(runner.ep.start_index, 7)
+        self.assertEqual(
+            runner.ep.real_time_start, int(df["time"].iloc[7]))
+        self.assertAlmostEqual(runner.ep.atr, 3.0)
+        init_ev = next(
+            s for s in runner.ep.steps if s.get("event") == "init_zone")
+        self.assertEqual(init_ev["bar_index"], 7)
+        self.assertEqual(runner.ep.terminal_status, "unfilled")
+
+    def test_opening_skip_exhaustion_emits_unfilled(self):
+        df = _make_df(_warmup_rows(6 + C.MAX_SKIP + 2, 10.0))
+        skip = ZonePlan("震荡区间", upper=0.0, lower=0.0, skip=1)
+        updates = []
+        ep = run_episode(
+            df, _ScriptedDecider(skip, []), "opening_skip", random.Random(1),
+            start_index=6, train_only=False, on_step=updates.append,
+        )
+        self.assertEqual(ep.outcome, "多次跳过无机会")
+        self.assertEqual(ep.terminal_status, "unfilled")
+        self.assertEqual(updates[-1]["event"], "done")
+        self.assertEqual(updates[-1]["terminal_status"], "unfilled")
 
     def test_pending_order_gap_past_tp1_is_canceled_and_never_fills(self):
         rows = _warmup_rows(6, 10.0, 20240102) + [
@@ -1870,6 +1999,500 @@ class TestRound7EngineContracts(unittest.TestCase):
         self.assertAlmostEqual(norm_steps[2]["exit"], 107.0, places=4)
         after = SCards._after_text(norm_steps, 0, 6, {"labels": {}})
         self.assertIn("第2根TP1平半仓@107.0", after)
+
+
+class TestRound8ReviewClosure(unittest.TestCase):
+    """R2-P0-1/2, B-P1-1/3, A-P1-3/4/5/6/8, C-P1-5/9/11 regression tests."""
+
+    def setUp(self):
+        self._saved = {k: getattr(C, k) for k in (
+            "WARMUP_BARS", "CONTEXT_BARS", "MAX_BARS", "MIN_TP1_ATR",
+            "USE_TICK_FOR_SAME_BAR")}
+        C.WARMUP_BARS = 5
+        C.CONTEXT_BARS = 5
+        C.MAX_BARS = 10
+        C.MIN_TP1_ATR = 1.0
+        C.USE_TICK_FOR_SAME_BAR = False
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(C, k, v)
+
+    # ---------- R2-P0-1 / B-P1-1: no scale/tick leak, bare-code regex ----------
+    def test_prompts_and_state_do_not_expose_scale_or_precise_tick(self):
+        from ashare.anonymizer import EpisodeAnonymizer, audit_free_text
+        from ashare import prompts as AP
+
+        anon = EpisodeAnonymizer(
+            alias="S01", sector_name="通信", real_code="600001.SH", real_name="测试股",
+            anchor_close=3.32, anchor_trade_date=20240102,
+        )
+        df = _make_df(_warmup_rows(20, 3.32, 20240102), atr=0.05, ema20=3.3)
+        df["pre_close"] = 3.32
+        df["limit_up"] = 3.65
+        df["limit_down"] = 2.99
+        scaled = anon.scale_df(df, trading_dates=[20240102, 20240103, 20240104])
+        precise_tick = f"{0.01 * anon.scale:.6g}"
+
+        ref = AP._price_reference_text(scaled, anon.scale)
+        self.assertIn("归一化", ref)
+        self.assertNotIn(precise_tick, ref)
+        self.assertNotIn("scale", ref.lower())
+        self.assertNotIn("tick", ref.lower())
+        self.assertEqual(audit_free_text(ref, forbidden_codes=["600001.SH"],
+                                        forbidden_names=["测试股"]), [])
+
+        state_txt = AP.state_to_text(
+            EpisodeState(), latest_bar=scaled.iloc[-1], price_scale=anon.scale)
+        _, plan_user = AP.build_plan_prompt(
+            scaled, min_gap=1.0, atr=0.05, price_scale=anon.scale)
+        _, decide_user = AP.build_decide_prompt(
+            scaled, state_txt, "震荡区间", "", min_tp1_pts=1.0, atr=0.05,
+            price_scale=anon.scale)
+        for text in (state_txt, plan_user, decide_user):
+            self.assertNotIn(precise_tick, text)
+            self.assertNotIn(f"scale={anon.scale:.6g}", text)
+            self.assertNotIn(f"scale={anon.scale!r}", text)
+
+        # 小数位里的 301205 不是裸创业板代码；真正的裸代码仍必须被审计拦截。
+        self.assertEqual(audit_free_text(
+            "归一化最小变动单位: 1 tick = 0.01 * scale = 0.301205"), [])
+        self.assertTrue(audit_free_text("参考 301205 的形态"))
+
+    # ---------- R2-P0-2: usage null + context-local model config ----------
+    def test_llm_usage_none_is_normalized_on_all_return_paths(self):
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "choices": [{"message": {"content": '{"ok": true}'},
+                                 "finish_reason": "stop"}],
+                    "usage": None,
+                }
+
+        with patch.object(LLM, "_key", return_value="k"), \
+                patch.object(LLM.httpx, "post", return_value=_Resp()):
+            content, usage, finish, _rc = LLM._post_primary(
+                {}, "https://unit.test/v1", retries=1)
+        self.assertEqual(content, '{"ok": true}')
+        self.assertEqual(usage, {})
+        self.assertEqual(finish, "stop")
+
+        with patch.object(LLM, "_base", return_value="https://unit.test/v1"), \
+                patch.object(LLM, "_key", return_value="k"), \
+                patch.object(LLM.request_policy, "matches", return_value=False), \
+                patch.object(LLM.httpx, "post", return_value=_Resp()):
+            content, usage = LLM.chat("s", "u", max_tokens=16)
+        self.assertEqual(content, '{"ok": true}')
+        self.assertEqual(usage, {})
+
+        class _Stream:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self):
+                yield ('data: {"choices":[{"delta":{"content":"{\\"ok\\": true}"},'
+                       '"finish_reason":"stop"}],"usage":"bad"}')
+                yield "data: [DONE]"
+
+            def read(self):
+                return b""
+
+        with patch.object(LLM, "_key", return_value="k"), \
+                patch.object(LLM.httpx, "stream", return_value=_Stream()):
+            content, usage = LLM._stream_chat(
+                {}, "https://unit.test/v1", None, diagnostics={})
+        self.assertEqual(content, '{"ok": true}')
+        self.assertEqual(usage, {})
+
+    def test_ai_decider_usage_null_and_non_numeric_fields_never_raise(self):
+        df = _make_df(_warmup_rows(6, 100.0, 20240102), atr=1.0)
+        reply = ('{"action":"hold","reason":"wait"}', None)
+        with patch("sim.llm.chat", return_value=reply):
+            ai = AIDecider(prompt_builder=AP)
+            dec = ai.decide(df, EpisodeState())
+        self.assertEqual(dec.action, "hold")
+        self.assertEqual(ai.usage, {"prompt": 0, "completion": 0, "calls": 1})
+
+        bad_usage = {"prompt_tokens": None, "completion_tokens": object()}
+        with patch("sim.llm.chat", return_value=(reply[0], bad_usage)):
+            ai2 = AIDecider(prompt_builder=AP)
+            ai2.decide(df, EpisodeState())
+        self.assertEqual(ai2.usage, {"prompt": 0, "completion": 0, "calls": 1})
+        # 直接喂 None / 非 dict 也不允许抛 AttributeError。
+        ai2._acc(None)
+        ai2._acc("not-a-dict")
+        self.assertEqual(ai2.usage["calls"], 3)
+
+    def test_use_model_config_overrides_globals_and_isolates_threads(self):
+        old_base = LLM._base()
+        old_model = LLM._model()
+        global_base = "https://global.example/v1"
+        global_model = "global-model"
+        with patch.object(LLM, "OVERRIDE_BASE", global_base), \
+                patch.object(LLM, "OVERRIDE_MODEL", global_model), \
+                patch.object(LLM, "OVERRIDE_KEY", "global-key"):
+            self.assertEqual(LLM._base(), global_base)
+            self.assertEqual(LLM._model(), global_model)
+            seen: dict = {}
+
+            def _worker():
+                seen["base"] = LLM._base()
+                seen["model"] = LLM._model()
+                seen["key"] = LLM._key(LLM._base())
+
+            with LLM.use_model_config(
+                    base="https://ctx.example/v1", model="ctx-model",
+                    key="ctx-key"):
+                self.assertEqual(LLM._base(), "https://ctx.example/v1")
+                self.assertEqual(LLM._model(), "ctx-model")
+                self.assertEqual(LLM._key(LLM._base()), "ctx-key")
+                cfg = LLM.model_config()
+                self.assertEqual(cfg["base"], "https://ctx.example/v1")
+                self.assertEqual(cfg["model"], "ctx-model")
+                self.assertTrue(cfg["has_key"])
+                t = threading.Thread(target=_worker)
+                t.start()
+                t.join()
+                # 子线程未继承 ContextVar -> 仍读全局配置，A 股回测与原版实盘隔离。
+                self.assertEqual(seen, {"base": global_base,
+                                        "model": global_model,
+                                        "key": "global-key"})
+
+                with LLM.use_model_config(model="nested-model"):
+                    self.assertEqual(LLM._model(), "nested-model")
+                    self.assertEqual(LLM._base(), "https://ctx.example/v1")
+                self.assertEqual(LLM._model(), "ctx-model")
+
+            with LLM.use_model_config(key="key-only"):
+                self.assertEqual(LLM._key(LLM._base()), "key-only")
+            self.assertEqual(LLM._key(LLM._base()), "global-key")
+            self.assertEqual(LLM._base(), global_base)
+            self.assertEqual(LLM._model(), global_model)
+        self.assertEqual(LLM._base(), old_base)
+        self.assertEqual(LLM._model(), old_model)
+
+    def test_use_model_config_never_falls_back_to_global_overrides(self):
+        # P1-4: A 股只配 model/key 或只配 base 时，绝不能串到原版全局 OVERRIDE_*。
+        with patch.object(LLM, "OVERRIDE_BASE", "https://global.example/v1"), \
+                patch.object(LLM, "OVERRIDE_MODEL", "global-model"), \
+                patch.object(LLM, "OVERRIDE_KEY", "global-key"):
+            # 只给 key + model：base 必须回退默认常量，而不是 OVERRIDE_BASE。
+            with LLM.use_model_config(
+                    key="ashare-key", model="ashare-model"):
+                self.assertEqual(LLM._base(), LLM.BASE)
+                self.assertEqual(LLM._model(), "ashare-model")
+                self.assertEqual(LLM._key(LLM._base()), "ashare-key")
+
+            # 只给 base：model 必须回退默认常量，而不是 OVERRIDE_MODEL；
+            # key 只允许环境变量/默认来源，绝不能回落到 OVERRIDE_KEY。
+            expected_model = (
+                LLM._LEGACY_MODEL
+                if LLM.BASE.rstrip("/") == LLM._LEGACY_BASE.rstrip("/")
+                else LLM.MODEL
+            )
+            with LLM.use_model_config(base=LLM.BASE):
+                self.assertEqual(LLM._model(), expected_model)
+                try:
+                    key = LLM._key(LLM._base())
+                except RuntimeError:
+                    key = ""
+                self.assertNotEqual(key, "global-key")
+
+    # ---------- A-P1-8: TP2 backfill only in A-share mode ----------
+    def test_tp2_backfill_only_when_prompt_builder_is_ashare(self):
+        df = _make_df(_warmup_rows(6, 100.0, 20240102), atr=1.0)
+        reply = ('{"action":"place_stop","side":"buy","entry":100.0,"sl":97.0,'
+                 '"tp1":104.0,"tp2":0,"upper":105,"lower":95,'
+                 '"cycle":"上涨通道","reason":"missing tp2"}',
+                 {"prompt_tokens": 1, "completion_tokens": 1})
+        with patch("sim.llm.chat", return_value=reply):
+            ashare_dec = AIDecider(prompt_builder=AP).decide(df, EpisodeState())
+        self.assertEqual(ashare_dec.action, "place_stop")
+        self.assertAlmostEqual(ashare_dec.tp2, 104.0, places=6)
+
+        legacy_df = _make_df(_warmup_rows(6, 10.0, 20240102), atr=1.0)
+        legacy_reply = ('{"action":"place_stop","side":"buy","entry":10.0,"sl":9.0,'
+                        '"tp1":11.0,"tp2":0,"upper":11,"lower":9,'
+                        '"cycle":"上涨通道","reason":"missing tp2"}',
+                        {"prompt_tokens": 1, "completion_tokens": 1})
+        from sim import prompt as legacy_prompt
+        with patch.object(legacy_prompt, "build_decide_prompt",
+                          return_value=("legacy-system", "legacy-user")), \
+                patch("sim.llm.chat", return_value=legacy_reply):
+            legacy_dec = AIDecider().decide(legacy_df, EpisodeState())
+        self.assertEqual(legacy_dec.action, "place_stop")
+        self.assertEqual(legacy_dec.tp2, 0.0)
+
+    # ---------- C-P1-5 / C-P1-9 / C-P1-11: zone snapshots + terminal status ----------
+    def test_skip_and_zone_events_have_bar_index_and_full_snapshot(self):
+        df = _make_df(_warmup_rows(10, 10.0, 20240102))
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 0.0, 0.0, reason="no setup", skip=2), []),
+            "t_skip_meta")
+        runner.begin(df, 5)
+        ev = runner.skip_events[0]
+        self.assertEqual(ev["bar_index"], 5)
+        for key in ("upper", "lower", "upper_band", "lower_band", "atr", "cycle", "reason"):
+            self.assertIn(key, ev["zone"])
+
+        runner = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                               "t_skip_mid")
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0, reason="initial")
+        runner.atr = 1.0
+        runner.upper_band = (11.5, 12.5)
+        runner.lower_band = (8.5, 9.5)
+        runner.ep = Episode("t_skip_mid", 0, 0, "震荡区间", 11.0, 9.0, 1.0,
+                            zone_plan_reason="initial")
+        runner.active = True
+        with patch("sim.engine._rezone", return_value=(
+                ZonePlan("震荡区间", 0.0, 0.0, reason="skip", skip=3),
+                (10.5, 11.5), (8.5, 9.5), 1.0)):
+            runner._do_rezone(df, 6, int(df["time"].iloc[6]))
+        ev = runner.ep.steps[-1]
+        self.assertEqual(ev["event"], "skip")
+        self.assertEqual(ev["bar_index"], 6)
+        self.assertEqual(ev["zone"]["upper"], 11.0)
+        self.assertEqual(ev["zone"]["lower"], 9.0)
+        self.assertEqual(ev["zone"]["upper_band"], [11.5, 12.5])
+        self.assertEqual(ev["zone"]["atr"], 1.0)
+        self.assertEqual(ev["zone"]["cycle"], "震荡区间")
+        self.assertEqual(ev["zone"]["reason"], "initial")
+
+        runner = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                               "t_rezone_meta")
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0, reason="old")
+        runner.atr = 1.0
+        runner.upper_band = (11.5, 12.5)
+        runner.lower_band = (8.5, 9.5)
+        runner.ep = Episode("t_rezone_meta", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        runner.active = True
+        with patch("sim.engine._rezone", return_value=(
+                ZonePlan("上涨通道", 12.0, 10.0, reason="new"),
+                (11.0, 13.0), (9.0, 11.0), 1.2)):
+            runner._do_rezone(df, 6, int(df["time"].iloc[6]))
+        ev = runner.ep.steps[-1]
+        self.assertEqual(ev["event"], "rezone")
+        self.assertEqual(ev["bar_index"], 6)
+        self.assertEqual(ev["zone"]["upper"], 12.0)
+        self.assertEqual(ev["zone"]["lower"], 10.0)
+        self.assertEqual(ev["zone"]["upper_band"], [11.0, 13.0])
+        self.assertEqual(ev["zone"]["lower_band"], [9.0, 11.0])
+        self.assertEqual(ev["zone"]["atr"], 1.2)
+        self.assertEqual(ev["zone"]["cycle"], "上涨通道")
+        self.assertEqual(ev["zone"]["reason"], "new")
+
+        # init_zone 由 feed 建立首局时写入精确 bar_index 与完整区间。
+        runner = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                               "t_init_meta")
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0, reason="init")
+        runner.atr = 1.0
+        runner.upper_band = (10.5, 12.0)
+        runner.lower_band = (8.5, 10.0)
+        runner.active = True
+        runner.feed(df, 6)
+        init_ev = next(s for s in runner.ep.steps if s.get("event") == "init_zone")
+        self.assertEqual(init_ev["bar_index"], 6)
+        self.assertEqual(init_ev["zone"]["upper"], 11.0)
+        self.assertEqual(init_ev["zone"]["lower"], 9.0)
+        half = C.ATR_MULT * 1.0
+        self.assertAlmostEqual(init_ev["zone"]["upper_band"][0], 11.0 - half, places=9)
+        self.assertAlmostEqual(init_ev["zone"]["upper_band"][1], 11.0 + half, places=9)
+        self.assertEqual(init_ev["zone"]["atr"], 1.0)
+
+    def test_pre_zone_is_captured_before_decision_and_zone_after_update(self):
+        df = _make_df(_warmup_rows(8, 10.0, 20240102))
+        runner = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                               "t_pre_zone")
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0, reason="before")
+        runner.atr = 1.0
+        runner.upper_band = (11.5, 12.5)
+        runner.lower_band = (8.5, 9.5)
+        runner.active = True
+        runner.ep = Episode("t_pre_zone", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        runner.commit_decision(df, 7, BarDecision("hold", upper=20.0, lower=15.0))
+        extra = runner.ep.steps[-1]["extra"]
+        self.assertEqual(extra["pre_zone"]["upper"], 11.0)
+        self.assertEqual(extra["pre_zone"]["lower"], 9.0)
+        self.assertEqual(extra["zone"]["upper"], 20.0)
+        self.assertEqual(extra["zone"]["lower"], 15.0)
+
+    def test_terminal_status_exited_unfilled_open_unsellable_and_on_step(self):
+        exited = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                               "t_term_exited")
+        exited.ep = Episode("t_term_exited", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        exited.state = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.0, 12.0, initial_risk=1.0))
+        exited._finish("止盈", exit_px=12.0)
+        self.assertEqual(exited.ep.terminal_status, "exited")
+
+        unfilled = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                                 "t_term_unfilled")
+        unfilled.ep = Episode("t_term_unfilled", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        unfilled._finish("未成交超时")
+        self.assertEqual(unfilled.ep.terminal_status, "unfilled")
+
+        unsellable = EpisodeRunner(_ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+                                   "t_term_unsellable")
+        unsellable.ep = Episode("t_term_unsellable", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        unsellable.state = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.0, 12.0, initial_risk=1.0))
+        unsellable._finish("数据结束未平仓(不可卖)", exit_px=None)
+        self.assertEqual(unsellable.ep.terminal_status, "open_unsellable")
+        self.assertIsNone(unsellable.ep.net_R)
+
+        rows = _warmup_rows(6, 10.0, 20240102) + [
+            {"open": 9.9, "high": 9.95, "low": 9.6, "close": 9.9, "trade_date": 20240103},
+            {"open": 10.1, "high": 10.3, "low": 10.0, "close": 10.25, "trade_date": 20240103},
+            {"open": 10.3, "high": 12.5, "low": 10.2, "close": 12.1, "trade_date": 20240104},
+        ]
+        df = _make_df(rows)
+        infos = []
+        ep = run_episode(
+            df,
+            _ScriptedDecider(ZonePlan("上涨通道", 12.0, 9.0), [
+                BarDecision("place_stop", side="buy", entry=10.2, sl=9.2,
+                            tp1=11.4, tp2=12.0)]),
+            "t_on_step", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+            on_step=infos.append,
+        )
+        self.assertEqual(ep.outcome, "止盈")
+        self.assertEqual(ep.terminal_status, "exited")
+        self.assertTrue(all("observed_bar_index" in info for info in infos))
+        self.assertEqual(infos[-1]["terminal_status"], "exited")
+        self.assertTrue(any(info["observed_bar_index"] == 8 for info in infos))
+
+    def test_passive_r_last_bar_close_blocked_returns_none(self):
+        class _Rules:
+            t_plus_1 = True
+
+            def is_locked_t1(self, pos, bar):
+                return False
+
+            def is_sell_blocked(self, bar):
+                return False, ""
+
+            def is_close_sell_blocked(self, bar):
+                return True, "收盘跌停无法卖出"
+
+            def exit_check(self, pos, bar, t, **kwargs):
+                return False, None, ""
+
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 12.0, 9.0), []),
+            "t_pass_close_blocked", costs=AShareCosts(), market_rules=_Rules())
+        st = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.0, 12.0, initial_risk=1.0,
+            entry_trade_date=20240103))
+        bar = {"time": 1, "open": 10.0, "high": 10.2, "low": 9.0, "close": 9.0,
+               "trade_date": 20240104, "volume": 1000}
+        self.assertIsNone(runner._passive_R(st, [bar]))
+
+    def test_trailing_invalid_bar_marks_open_unsellable_not_old_close(self):
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+            "t_tail_invalid", costs=AShareCosts(), market_rules=AShareRules())
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0)
+        runner.atr = 1.0
+        runner.upper_band = (10.5, 12.0)
+        runner.lower_band = (8.5, 10.0)
+        runner.active = True
+        runner.ep = Episode("t_tail_invalid", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        runner.state = EpisodeState(position=Position(
+            "buy", 10.0, 9.0, 11.2, 12.0, initial_risk=1.0,
+            entry_trade_date=20240103))
+        runner._bars = [{"time": 1, "open": 10.0, "high": 10.2, "low": 9.8,
+                         "close": 10.0, "trade_date": 20240104, "volume": 1000}]
+        df = _make_df(_warmup_rows(8, 10.0, 20240102))
+        df["close"] = df["close"].astype(object)
+        df.loc[7, "close"] = "bad"
+        self.assertFalse(runner.feed(df, 7))
+        self.assertTrue(runner._last_bar_invalid)
+        runner.finish_data_end()
+        self.assertEqual(runner.ep.outcome, "数据结束未平仓(不可卖)")
+        self.assertIsNone(runner.ep.net_R)
+        self.assertIsNone(runner.ep.result_R)
+        self.assertEqual(runner.ep.terminal_status, "open_unsellable")
+
+    # ---------- A-P1-6: A-share enforce -> 0.01 rounding -> revalidate ----------
+    def test_ashare_order_is_rounded_to_cent_then_revalidated(self):
+        from ashare.calendar import round_price
+        bar = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+               "volume": 1000, "trade_date": 20240103, "pre_close": 100.0}
+        dec = BarDecision("place_stop", side="buy", entry=100.004, sl=97.0,
+                          tp1=104.0, tp2=105.0)
+        state = EpisodeState()
+        _apply_decision(dec, state, market_rules=AShareRules(), current_bar=bar)
+        self.assertIsNotNone(state.pending)
+        o = state.pending
+        self.assertEqual(o.entry, round_price(100.004))
+        for value in (o.entry, o.sl, o.tp1, o.tp2):
+            self.assertAlmostEqual(value, round_price(value), places=9)
+        self.assertTrue(o.sl > 0.0 and o.sl < o.entry < o.tp1 <= o.tp2)
+        rr = (o.tp1 - o.entry) / (o.entry - o.sl)
+        self.assertGreaterEqual(rr + 1e-9, 1.0)
+
+        # 取整后结构坍缩（tp1 与 entry 同价）-> 拒单，绝不挂不可执行单。
+        bad = BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                          tp1=10.004, tp2=10.004)
+        bad_state = EpisodeState()
+        _apply_decision(bad, bad_state, market_rules=AShareRules(),
+                        current_bar=dict(bar))
+        self.assertIsNone(bad_state.pending)
+        self.assertIn("止损", bad.reason)
+
+        # 原版 market_rules=None 不取整，保持原契约。
+        legacy = BarDecision("place_stop", side="buy", entry=10.004, sl=9.004,
+                             tp1=11.004, tp2=12.004)
+        legacy_state = EpisodeState()
+        _apply_decision(legacy, legacy_state, current_bar=dict(bar))
+        self.assertIsNotNone(legacy_state.pending)
+        self.assertAlmostEqual(legacy_state.pending.entry, 10.004, places=9)
+
+    # ---------- A-P1-3: flat limit-down sell/label fail-closed ----------
+    def test_flat_limit_down_without_limits_is_sell_blocked_and_label_not_executable(self):
+        rules = AShareRules()
+        base = {"open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0,
+                "pre_close": 10.0, "volume": 1000, "trade_date": 20240104}
+        blocked, reason = rules.is_sell_blocked(base)
+        self.assertTrue(blocked)
+        self.assertIn("跌停", reason)
+        self.assertTrue(L._bar_not_executable(base))
+
+        st_flat = dict(base, open=9.5, high=9.5, low=9.5, close=9.5, is_st=1)
+        self.assertTrue(rules.is_sell_blocked(st_flat)[0])
+        self.assertTrue(L._bar_not_executable(st_flat))
+
+        for price, expected in ((9.55, True), (9.550001, False)):
+            with self.subTest(price=price):
+                boundary = dict(base, open=price, high=price, low=price, close=price, is_st=None)
+                self.assertEqual(rules.is_sell_blocked(boundary)[0], expected)
+                self.assertEqual(L._bar_not_executable(boundary), expected)
+        up = dict(base, open=10.45, high=10.45, low=10.45, close=10.45, is_st=None)
+        self.assertTrue(rules.is_buy_blocked(Order("limit", "buy", 10.45, 10, 11, 12), up)[0])
+
+        # 平价但只跌 1%：可证明不是跌停，不能误伤普通平价合成行情。
+        normal = dict(base, open=9.9, high=9.9, low=9.9, close=9.9)
+        self.assertFalse(rules.is_sell_blocked(normal)[0])
+        self.assertFalse(L._bar_not_executable(normal))
+
+        # 平价且缺跌停价/昨收：无法证明非跌停 -> fail-closed。
+        unknown = {"open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                   "volume": 1000, "trade_date": 20240104}
+        self.assertTrue(rules.is_sell_blocked(unknown)[0])
+        self.assertTrue(L._bar_not_executable(unknown))
+
+        # 有跌停价且明显未封死时正常放行（缺失才 fail-closed）。
+        with_limit = dict(unknown, limit_down=9.0)
+        self.assertFalse(rules.is_sell_blocked(with_limit)[0])
+        self.assertFalse(L._bar_not_executable(with_limit))
 
 
 if __name__ == "__main__":

@@ -25,7 +25,12 @@ _RE_YEAR = re.compile(r"(?<![\d.])(201[5-9]|202[0-9])(?!\d|\.\d|[wWmMkK]\b)")
 _RE_DATE_SEP = re.compile(r"(?<!\d)(20[12]\d[-/]\d{1,2}[-/]\d{1,2})(?!\d)")
 _RE_DATE_COMPACT = re.compile(r"(?<!\d)(20[12]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?!\d)")
 _RE_EXCHANGE_CODE = re.compile(r"(?<!\d)\d{6}\.(?:SH|SZ|BJ|SI)(?![A-Za-z0-9_])", re.IGNORECASE)
-_RE_ASHARE_BARE_CODE = re.compile(r"(?<!\d)(?:(?:60[0135]|00[0-3]|30[01]|688|689|920|430)\d{3}|8[2378]\d{4})(?!\d)")
+# 裸代码两侧都不能紧邻数字或小数点：归一化价格 0.301205 里的 301205
+# 只是小数位，不是创业板代码。尾部只排除“数字”或“小数点+数字”，
+# 这样句末标点（如“代码 600519.”）仍能被准确抓到。
+_RE_ASHARE_BARE_CODE = re.compile(
+    r"(?<![\d.])(?:(?:60[0135]|00[0-3]|30[01]|688|689|920|430)\d{3}|8[2378]\d{4})(?!\d|\.\d)"
+)
 # 申万一级行业指数原始代码（如 801010 / 801010.SI）。带交易所后缀的由
 # _RE_EXCHANGE_CODE 先抓；这里只抓自由文本/行业名里的裸 801xxx，OHLCV 数字行豁免。
 _RE_SW_INDEX_BARE_CODE = re.compile(r"(?<!\d)801\d{3}(?!\d|\.(?:SH|SZ|BJ|SI)\b)", re.IGNORECASE)
@@ -347,11 +352,14 @@ def audit_no_leak(
         code = str(raw_code).strip()
         if not code:
             continue
-        if re.search(re.escape(code), text, flags=re.IGNORECASE):
-            _add(f"Leaked stock code: {code}")
         bare = code.split(".")[0]
+        is_bare_code = len(bare) == 6 and bare.isdigit() and bare == code
+        # 裸 6 位黑名单代码与 _RE_ASHARE_BARE_CODE 使用完全相同的边界：
+        # 小数内部（0.301205）绝不误杀，句末点号（代码 600519.）仍命中。
+        if not is_bare_code and re.search(re.escape(code), text, flags=re.IGNORECASE):
+            _add(f"Leaked stock code: {code}")
         if len(bare) == 6 and bare.isdigit():
-            if re.search(rf"(?<!\d){re.escape(bare)}(?!\d)", text):
+            if re.search(rf"(?<![\d.]){re.escape(bare)}(?!\d|\.\d)", text):
                 _add(f"Leaked bare 6-digit code: {bare}")
 
     name_pattern = _name_scan_pattern(forbidden_names)

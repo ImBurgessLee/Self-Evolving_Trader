@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -377,6 +379,7 @@ class TestAShareAPI(unittest.TestCase):
         self.tc_dir = root / "cards_ashare"
         self.sc_dir = root / "selection_cards"
         self.cache_dir = root / "cache"
+        self.model_cfg_file = root / ".ashare_model_cfg.json"
         self.ep_dir.mkdir(parents=True)
         self.tc_dir.mkdir(parents=True)
         self.sc_dir.mkdir(parents=True)
@@ -413,6 +416,7 @@ class TestAShareAPI(unittest.TestCase):
             mock.patch.object(routes, "TRADING_CARDS_DIR", self.tc_dir),
             mock.patch.object(routes, "SELECTION_CARDS_DIR", self.sc_dir),
             mock.patch.object(routes, "CACHE_DB", self.cache_dir / "ashare_cache.sqlite"),
+            mock.patch.object(routes, "ASHARE_MODEL_CFG_FILE", self.model_cfg_file),
         ]
         for p in self.patches:
             p.start()
@@ -684,54 +688,60 @@ class TestAShareAPI(unittest.TestCase):
         from sim import llm
 
         base = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode"
-        config_file = Path(self.tmp.name) / "model.json"
         config = {"base": base, "model": "demo", "key": "test-key"}
-        config_file.write_text(json.dumps(config), encoding="utf-8")
-        with mock.patch.multiple(llm, _CFG_FILE=config_file, OVERRIDE_BASE="",
-                                 OVERRIDE_MODEL="", OVERRIDE_KEY=""):
+        self.model_cfg_file.write_text(json.dumps(config), encoding="utf-8")
+
+        got = self.client.get("/api/ashare/config")
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.json()["config"]["base"], base + "/v1")
+        self.assertTrue(got.json()["config"]["has_key"])
+
+        # 独立配置保存：Token Plan 路径归一化，且只写 A 股自己的文件。
+        before_overrides = (llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY)
+        for value in (base + "/v1", base + "/"):
+            response = self.client.post("/api/ashare/config", json={"base": value})
+            self.assertEqual(response.json()["config"]["base"], base + "/v1")
+            saved = json.loads(self.model_cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["base"], base + "/v1")
+            self.assertEqual(saved["model"], "demo")
+            self.assertEqual(saved["key"], "test-key")
+        self.assertEqual(
+            (llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY),
+            before_overrides,
+        )
+
+        # 兼容 sim.llm._load_overrides：原版实盘配置加载仍能归一化同一接口。
+        legacy_file = Path(self.tmp.name) / "legacy_model.json"
+        legacy_file.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.multiple(
+            llm, _CFG_FILE=legacy_file,
+            OVERRIDE_BASE="", OVERRIDE_MODEL="", OVERRIDE_KEY="",
+        ):
             llm._load_overrides()
             self.assertEqual(llm.model_config()["base"], base + "/v1")
-            for value in (base + "/v1", base + "/"):
-                response = self.client.post("/api/ashare/config", json={"base": value})
-                self.assertEqual(response.json()["config"]["base"], base + "/v1")
-                self.assertEqual(json.loads(config_file.read_text(encoding="utf-8")),
-                                 {**config, "base": base + "/v1"})
 
-            with mock.patch.object(llm.httpx, "post") as post:
-                post.return_value.status_code = 200
-                post.return_value.json.return_value = {"choices": [{"message": {"content": "{}"}}]}
-                llm.chat("system", "user")
-                self.assertEqual(post.call_args.args[0], base + "/v1/chat/completions")
-
-            other = "https://example.org/compatible-mode"
-            llm.set_overrides(base=other)
-            self.assertEqual(llm.model_config()["base"], other)
-            self.assertFalse(llm.model_config()["has_key"])
+        # 任何一次 A 股配置 POST 都不得改写原版实盘的全局 OVERRIDE_*。
+        self.assertEqual(
+            (llm.OVERRIDE_BASE, llm.OVERRIDE_MODEL, llm.OVERRIDE_KEY),
+            before_overrides,
+        )
 
     def test_config_get_and_post(self):
         fake_state = {"base": "https://api.example.com/v1", "model": "demo-model", "key_mask": "sk-****1234", "has_key": True, "is_custom": True}
 
-        def fake_set(base=None, model=None, key=None):
-            if base is not None:
-                fake_state["base"] = base
-            if model is not None:
-                fake_state["model"] = model
-            if key:
-                fake_state["has_key"] = True
-                fake_state["key_mask"] = "sk-****9999"
-
         fake_llm = mock.MagicMock()
         fake_llm.model_config.side_effect = lambda: dict(fake_state)
-        fake_llm.set_overrides.side_effect = fake_set
 
         with mock.patch.dict(sys.modules, {"sim.llm": fake_llm}):
             # Also patch attribute on sim package if already imported
             import sim
             with mock.patch.object(sim, "llm", fake_llm, create=True):
+                # 独立配置文件不存在时只读回退 sim.llm.model_config()。
                 g = self.client.get("/api/ashare/config")
                 self.assertEqual(g.status_code, 200)
                 self.assertTrue(g.json()["ok"])
                 self.assertEqual(g.json()["config"]["model"], "demo-model")
+                self.assertEqual(g.json()["config"]["source"], "fallback")
 
                 bad = self.client.post("/api/ashare/config", json={"base": "ftp://bad-host"})
                 self.assertEqual(bad.status_code, 400)
@@ -743,6 +753,24 @@ class TestAShareAPI(unittest.TestCase):
                 self.assertEqual(p.json()["config"]["model"], "new-model")
                 self.assertEqual(p.json()["config"]["key_mask"], "sk-****9999")
                 self.assertNotIn("sk-test-9999", p.text)
+                self.assertEqual(p.json()["config"]["source"], "ashare")
+                # 独立配置写入后，绝不调用原版实盘的 set_overrides。
+                fake_llm.set_overrides.assert_not_called()
+                saved = json.loads(self.model_cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved, {
+                    "base": "https://api.new.com/v1",
+                    "model": "new-model",
+                    "key": "sk-test-9999",
+                })
+
+                # 留空 Key 保留旧值，但响应永远不回显明文 Key。
+                p2 = self.client.post("/api/ashare/config", json={"model": "m2"})
+                self.assertEqual(p2.status_code, 200)
+                self.assertNotIn("sk-test-9999", p2.text)
+                self.assertEqual(
+                    json.loads(self.model_cfg_file.read_text(encoding="utf-8"))["key"],
+                    "sk-test-9999",
+                )
 
     def test_run_status_endpoint(self):
         res = self.client.get("/api/ashare/run/status")
@@ -755,6 +783,39 @@ class TestAShareAPI(unittest.TestCase):
             "completed", "attempted", "skipped", "data_missing",
         ):
             self.assertIn(key, d)
+
+    def test_live_snapshot_sanitizes_non_finite_floats(self):
+        saved_ep = routes._LIVE_EPISODE
+        saved_version = routes._JOB_STATE.get("live_version")
+        self.addCleanup(setattr, routes, "_LIVE_EPISODE", saved_ep)
+        self.addCleanup(routes._JOB_STATE.__setitem__, "live_version", saved_version)
+        try:
+            routes._LIVE_EPISODE = {
+                "episode_id": "live_nan",
+                "net_R": float("nan"),
+                "steps": [{"bar_index": 1, "extra": {"atr": float("inf")}}],
+            }
+            routes._JOB_STATE["live_version"] = 7
+            snap = routes._live_snapshot()
+            self.assertIsNone(snap["episode"]["net_R"])
+            self.assertIsNone(snap["episode"]["steps"][0]["extra"]["atr"])
+        finally:
+            routes._LIVE_EPISODE = saved_ep
+            routes._JOB_STATE["live_version"] = saved_version
+
+    def test_run_returns_409_when_cross_process_lock_is_held(self):
+        from ashare import backtest as ashare_bt
+        lock = ashare_bt.acquire_run_lock(routes.EPISODES_DIR, timeout=0)
+        self.assertIsNotNone(lock)
+        try:
+            res = self.client.post(
+                "/api/ashare/run",
+                json={"split": "train", "episodes": 1, "decider": "dummy", "seed": 1},
+            )
+        finally:
+            lock.release()
+        self.assertEqual(res.status_code, 409)
+        self.assertIn("进程", res.json()["error"])
 
     def test_backtest_worker_reports_completed_not_requested(self):
         saved = {k: (list(v) if isinstance(v, list) else v) for k, v in routes._JOB_STATE.items()}
@@ -799,7 +860,7 @@ class TestAShareAPI(unittest.TestCase):
             "function stepReaction(",
             "function stepTrace(",
             "extra.t1_locked",
-            "loadEpSeq",
+            "viewSeq",
             "loadListSeq",
             "ashare_chart_mode",
             "已截断预览",
@@ -1237,14 +1298,17 @@ class TestAShareAPI(unittest.TestCase):
         js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
         for token in (
             "function rezoneBarIndex(",
+            "function rezoneStepIndex(",
             "function causalRezoneTraces(",
             "if (revealPostHoc()) return rows;",
-            "return bi !== null && bi <= limit;",
-            "const rezoneTraces = causalRezoneTraces(allRezoneTraces, auditCurBarIdx);",
+            "return bi !== null && (si === null ? bi < limit : bi <= limit);",
+            "const rezoneTraces = causalRezoneTraces(allRezoneTraces, auditCurBarIdx, curIdx);",
             "rezoneHidden",
             "meta.rezone_traces",
+            "step_index",
         ):
             self.assertIn(token, js, f"ashare.js 缺少因果 rezone 契约片段: {token}")
+        self.assertNotRegex(js, r'\bof\s*\(\s*["\'][^\r\n]*?["\']\s*,')
         # 审计页不得再直接使用全量 rezone_traces 渲染。
         self.assertNotIn(
             "const rezoneTraces = Array.isArray(ep.meta?.rezone_traces)",
@@ -1383,6 +1447,232 @@ class TestAShareAPI(unittest.TestCase):
         ):
             self.assertIn(tok, js)
 
+    def test_frontend_r2_causal_live_hardening_contracts(self):
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        html = (STATIC_DIR / "ashare.html").read_text(encoding="utf-8")
+        for tok in (
+            # 价格口径显式优先
+            'price_unit', 'unit === "real"',
+            # 实时跟随游标/防旧响应
+            'observed_bar_index', 'currentCursorBarIndex', 'viewSeq',
+            'jobIdAtRequest', '保留上次有效画面',
+            # 因果区间/终态
+            'hasSkipOnlyPrefix', '终态 · 持仓不可卖', 'terminal_status',
+            # 缓存键与结果遮罩
+            'state.cardCache.get(key)', 'maskResultText', 'showResults',
+            # 环境表维度
+            'measure', 'market_regime', 'sector_rank_bucket',
+        ):
+            self.assertIn(tok, js)
+        self.assertIn("web/.ashare_model_cfg.json", html)
+
+    def test_unlocked_lock_file_is_not_treated_as_held(self):
+        """P0-1：release 保留锁文件，但只有真实 OS 锁才算“被占用”。"""
+        from ashare import backtest as ashare_bt
+
+        lock_path = self.ep_dir / ashare_bt.ASHARE_RUN_LOCK_NAME
+        lock_path.write_text("{}", encoding="utf-8")
+        self.assertFalse(ashare_bt.ashare_run_lock_held(routes.EPISODES_DIR))
+        lock = ashare_bt.acquire_run_lock(routes.EPISODES_DIR, timeout=0)
+        self.assertIsNotNone(lock)
+        self.assertTrue(ashare_bt.ashare_run_lock_held(routes.EPISODES_DIR))
+        lock.release()
+        self.assertTrue(lock_path.exists())
+        self.assertFalse(ashare_bt.ashare_run_lock_held(routes.EPISODES_DIR))
+
+    def test_worker_preserves_open_unsellable_terminal_status(self):
+        """P1-5：批次终态直接消费 terminal_status，open_unsellable 不被抹平。"""
+        saved = {k: (list(v) if isinstance(v, list) else v) for k, v in routes._JOB_STATE.items()}
+        self.addCleanup(lambda: routes._JOB_STATE.update(saved))
+        routes._JOB_STATE["running"] = True
+        routes._JOB_STATE["logs"] = []
+        routes._JOB_STATE["recent_results"] = []
+        routes._JOB_STATE["terminal_status"] = ""
+
+        def fake_batch(split, episodes, decider="ai", seed=42, progress_cb=None,
+                       live_cb=None, stop_event=None):
+            if live_cb:
+                live_cb({"stage": "trading", "terminal_status": "unfilled"})
+                self.assertEqual(routes._job_snapshot()["terminal_status"], "unfilled")
+                live_cb({"stage": "selecting"})
+                self.assertEqual(routes._job_snapshot()["terminal_status"], "")
+                live_cb({
+                    "stage": "trading",
+                    "episode_id": "ashare_train_unsellable",
+                    "position_status": "closed",
+                    "position_summary": "已平仓 · 数据结束未平仓(不可卖)",
+                    "terminal_status": "open_unsellable",
+                    "live_episode": {
+                        "episode_id": "ashare_train_unsellable",
+                        "steps": [],
+                        "meta": {"ashare": True, "live": True},
+                    },
+                })
+            return {
+                "split": split, "decider": decider, "attempted": 1,
+                "completed": 1, "skipped": 0, "data_missing": 0,
+                "episodes": [{"episode_id": "ashare_train_unsellable"}],
+                "latest_episode": "ashare_train_unsellable",
+                "summary": {},
+            }
+
+        from ashare import backtest as ashare_bt
+        with mock.patch.object(ashare_bt, "run_backtest_batch", new=fake_batch):
+            routes._run_backtest_worker(
+                "bt_terminal_test", "train", 1, "dummy", 42,
+            )
+        snap = routes._job_snapshot()
+        self.assertEqual(snap["terminal_status"], "open_unsellable")
+        self.assertFalse(snap["running"])
+
+    def test_frontend_single_flight_view_seq_cache_key_and_result_mask_contracts(self):
+        """P1-5：单飞轮询 / 共用 viewSeq / 全量缓存键 / 结果遮罩契约。"""
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        for token in (
+            "let viewSeq = 0;",
+            "let jobPollInFlight = false;",
+            "const seq = ++viewSeq;",
+            "const reqId = ++viewSeq;",
+            "if (jobPollInFlight) return;",
+            "state.jobTimer = setTimeout(pollOnce, 0);",
+            "state.jobTimer = setTimeout(pollOnce, 800);",
+            "function cardsCacheKey(kind, group, page, source, split)",
+            'kind || "", group || "", source || "all", split || "all"',
+            "cardCache: new Map()",
+            "state.cardCache.set(cacheKey, data)",
+            "state.showResults ? logsText : maskResultText(logsText)",
+            "state.showResults && isNum(it.net_R)",
+            "if (!state.showResults) pSummary = maskResultText(pSummary);",
+            'pStatus = "unsellable";',
+            'pSummary = "持仓不可卖 · T+1/跌停";',
+        ):
+            self.assertIn(token, js, f"ashare.js 缺少 P1-5 契约片段: {token}")
+        # 轮询绝不能再使用 setInterval 并发触发。
+        self.assertNotIn("setInterval(pollOnce", js)
+        self.assertNotIn("liveReqSeq", js)
+        self.assertNotIn("loadEpSeq", js)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required to exercise the frontend")
+    def test_frontend_async_views_card_cache_and_outcome_mask(self):
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const requests = [];
+const nodes = new Map();
+const context = {
+  window: {
+    addEventListener() {},
+    LightweightCharts: {
+      CrosshairMode: { Normal: 0 },
+      createChart: () => ({
+        addCandlestickSeries() {},
+        addLineSeries() {},
+        addHistogramSeries() {},
+        timeScale: () => ({ subscribeVisibleLogicalRangeChange() {} }),
+      }),
+    },
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  localStorage: { getItem: () => null },
+  document: {
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, { classList: { toggle() {} }, style: {}, addEventListener() {} });
+      return nodes.get(id);
+    },
+  },
+  URLSearchParams,
+  fetch(url) {
+    return new Promise(resolve => {
+      requests.push({ url, reply: data => resolve({ ok: true, json: async () => data }) });
+    });
+  },
+};
+const source = fs.readFileSync(process.argv[2], "utf8").replace(
+  "  init();",
+  "  Object.assign(globalThis, { state, loadEpisodes, loadCards, causalRezoneTraces, " +
+  "maskResultText, renderLiveBanner, invalidateCardsCache, nextView: () => ++viewSeq });",
+);
+vm.runInNewContext(source, context);
+
+const timeout = setTimeout(() => { throw new Error("unresolved frontend request"); }, 3000);
+(async () => {
+  const { state, loadEpisodes, loadCards, causalRezoneTraces, maskResultText,
+    renderLiveBanner, invalidateCardsCache, nextView } = context;
+  const rows = [
+    { label: "previous", bar_index: 4 },
+    { label: "same without step", barIndex: 5 },
+    { label: "same visible", trace: { bar_index: 5, stepIndex: 2 } },
+    { label: "same future", bar_index: 5, step_index: 3 },
+    { label: "future", cur_bar_index: 6 },
+  ];
+  assert.deepEqual(
+    Array.from(causalRezoneTraces(rows, 5, 2), row => row.label),
+    ["previous", "same visible"],
+  );
+  assert.equal(causalRezoneTraces(rows, 6, 3).length, 4);
+  state.chartMode = "full";
+  assert.equal(causalRezoneTraces(rows, 5, 2).length, 5);
+  state.chartMode = "causal";
+
+  state.episode = { episode_id: "live", meta: { live: true } };
+  state.liveJob = { running: true };
+  for (const scenario of ["resumed", "already following", "newer view", "empty list"]) {
+    state.liveFollow = scenario === "already following";
+    const before = requests.length;
+    const list = loadEpisodes();
+    if (scenario === "resumed") state.liveFollow = true;
+    if (scenario === "already following") state.liveFollow = false;
+    if (scenario === "newer view" || scenario === "empty list") nextView();
+    requests[before].reply({ episodes: scenario === "empty list" ? [] : [{ episode_id: "past" }] });
+    await list;
+    assert.equal(requests.length, before + 1, scenario);
+    assert.equal(state.episode.episode_id, "live", scenario);
+  }
+
+  state.split = "train";
+  const kind = "trading";
+  const trainAI = loadCards(kind, "group", 1, "ai");
+  requests.at(-1).reply({ cards: ["train-ai"] });
+  await trainAI;
+  const slow = loadCards(kind, "group", 1, "dummy");
+  const slowResponse = requests.at(-1);
+  state.split = "test";
+  const fresh = loadCards(kind, "group", 1, "dummy");
+  assert.notEqual(requests.at(-1), slowResponse, "test must fetch its own cards");
+  assert.match(requests.at(-1).url, /source=dummy&split=test/);
+  requests.at(-1).reply({ cards: ["test-dummy"] });
+  await fresh;
+  slowResponse.reply({ cards: ["stale-train-dummy"] });
+  await slow;
+  assert.equal(state.cardCache.has("trading|group|dummy|train|1"), false);
+
+  const count = requests.length;
+  await loadCards(kind, "group", 1, "dummy");
+  state.split = "train";
+  await loadCards(kind, "group", 1, "ai");
+  assert.equal(requests.length, count);
+  assert.equal(state.cardCache.get("trading|group|ai|train|1").cards[0], "train-ai");
+  assert.equal(state.cardCache.get("trading|group|dummy|test|1").cards[0], "test-dummy");
+  invalidateCardsCache();
+  assert.equal(state.cardCache.size, 0);
+
+  const logs = "完成 结局=止盈 净R=1.25 (2s)\n总结 · 结局=跌停无法卖出";
+  assert.equal(maskResultText(logs), "完成 结局=*** 净R=*** (2s)\n总结 · 结局=***");
+  for (const [status, text] of [
+    ["unfilled", "未成交结束"], ["open_unsellable", "持仓不可卖"], ["exited", "已平仓"],
+  ]) {
+    renderLiveBanner({ running: true, terminal_status: status });
+    assert.ok(nodes.get("livePositionBadge").textContent.startsWith(text));
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => clearTimeout(timeout));
+"""
+        result = subprocess.run(
+            ["node", "-", str(STATIC_DIR / "ashare.js")], input=script,
+            capture_output=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import contextvars
 import csv
 import datetime as dt
 import inspect
@@ -15,6 +16,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
@@ -54,6 +56,7 @@ from .config import (
     HIGH_CONTEXT_BARS,
     MAIN_INDICES,
     MAX_BARS,
+    MIN_GAP_FILL_RR,
     OVERLAP_EXCLUDE_DAYS,
     SELL_COMMISSION_BPS,
     SELL_STAMP_DUTY_BPS,
@@ -76,6 +79,23 @@ _csv_lock = threading.Lock()
 _cards_lock = threading.RLock()
 _summary_lock = threading.Lock()
 _skip_lock = threading.Lock()
+
+# R2-P0-7：A 股工作台使用完全独立的模型配置文件，绝不写原版实盘的
+# web/.model_cfg.json，也不修改 sim.llm 的全局 OVERRIDE_*。
+ASHARE_MODEL_CFG_FILE: Path = (
+    Path(__file__).resolve().parent.parent / "web" / ".ashare_model_cfg.json"
+)
+
+# R2-P0-8：同一产物目录的跨进程互斥/占位文件。
+ASHARE_RUN_LOCK_NAME = ".ashare_run.lock"
+RUN_LOCK_TIMEOUT_SEC = 2.0
+RUN_LOCK_STALE_SEC = 6 * 3600
+
+# P1-4-cfg：批量任务开始时解析一次完整的 A 股模型配置快照，并在该任务
+# 的 contextvars 上下文内固定复用；子局绝不再逐局重读配置。
+_ASHARE_MODEL_CFG_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "ashare_model_cfg_snapshot", default=None
+)
 
 CSV_FIELDS = [
     "episode_id", "split", "as_of_date", "code", "name", "alias", "sector",
@@ -242,6 +262,69 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
+def _offline_60m_coverage_ok(
+    cache: AShareCache,
+    code: str,
+    start_td: int,
+    end_td: int,
+    expected_tds: list[int],
+    df_60m: pd.DataFrame,
+) -> tuple[bool, str]:
+    """P1-1-offline：离线路径的 60m/日线覆盖校验。
+
+    只要 cache 的 trading_calendar 有数据，就必须复用
+    ``cache.has_60m_coverage(..., trading_dates=...)`` 的严格标准：每个交易日
+    4 根 60m（09:30/10:30/13:00/14:00）且日线状态行完整。没有 calendar 的
+    合成测试/旧缓存则回退到按交易日出现率的宽松校验，保持兼容。
+    """
+    expected = sorted({int(d) for d in (expected_tds or [])})
+    if not expected:
+        return True, ""
+    strict = callable(getattr(cache, "has_60m_coverage", None))
+    calendar_tds: list[int] = []
+    if strict:
+        try:
+            calendar_tds = [
+                int(d) for d in (cache.get_trading_dates(start_td, end_td) or [])
+            ]
+        except Exception:
+            calendar_tds = []
+    if strict and calendar_tds:
+        try:
+            ok = bool(cache.has_60m_coverage(
+                code, start_td, end_td, trading_dates=expected,
+            ))
+        except TypeError:
+            # 兼容尚未接受 trading_dates 的旧 cache 实现。
+            try:
+                ok = bool(cache.has_60m_coverage(code, start_td, end_td))
+            except Exception:
+                ok = False
+        except Exception:
+            ok = False
+        if not ok:
+            return False, (
+                "60m/日线严格覆盖不足（每个交易日必须 09:30/10:30/13:00/14:00 "
+                "四根 60m 且日线行完整）"
+            )
+        return True, ""
+    if not isinstance(df_60m, pd.DataFrame) or "trade_date" not in df_60m.columns:
+        return True, ""
+    actual_tds = {
+        int(v) for v in pd.to_numeric(
+            df_60m["trade_date"], errors="coerce",
+        ).dropna().unique().tolist()
+    }
+    missing_tds = [d for d in expected if d not in actual_tds]
+    coverage = 1.0 - (len(missing_tds) / len(expected))
+    if coverage < 0.9:
+        return False, (
+            f"60m 交易日历覆盖不足（{len(actual_tds)}/{len(expected)}，"
+            f"缺失 {len(missing_tds)} 天）"
+        )
+    return True, ""
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """唯一后缀临时文件 + flush/fsync + os.replace 原子替换。"""
     path = Path(path)
@@ -269,6 +352,310 @@ def _atomic_write_json(path: Path, payload: Any, *, indent: int = 2) -> None:
     _atomic_write_text(path, text)
 
 
+def _normalize_model_base(base: Any) -> str:
+    """与 sim.llm._normalize_base 保持一致的接口路径归一化。"""
+    text = str(base or "").strip()
+    token_plan = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode"
+    if text.rstrip("/") == token_plan:
+        return token_plan + "/v1"
+    return text
+
+
+def _read_ashare_model_cfg() -> dict | None:
+    """只读 A 股独立模型配置；文件不存在/损坏时返回 None（调用方回退）。"""
+    try:
+        data = json.loads(Path(ASHARE_MODEL_CFG_FILE).read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _ashare_model_config_snapshot() -> dict:
+    """一次性解析完整 A 股模型配置快照（base/model/key 均为显式值）。
+
+    P1-4-cfg：配置文件存在但字段为空时，必须补齐“A 股自己的”默认值，绝不
+    把 ``None`` 留给 ``use_model_config``（那会回退到原版实盘全局 OVERRIDE_*）。
+    配置文件不存在/损坏时，固定批次启动时有效的模型配置。
+    """
+    from sim import llm
+
+    data = _read_ashare_model_cfg()
+    if data is None:
+        base = llm._base()
+        try:
+            key = llm._key(base)
+        except RuntimeError:
+            key = ""
+        return {"base": base, "model": llm._model(), "key": key, "source": "effective"}
+    raw_base = _normalize_model_base(data.get("base"))
+    raw_model = str(data.get("model") or "").strip()
+    raw_key = str(data.get("key") or "").strip()
+    legacy_base = _normalize_model_base(llm._LEGACY_BASE)
+    default_base = _normalize_model_base(llm.BASE)
+    legacy_model = llm._LEGACY_MODEL
+    default_model = llm.MODEL
+    # 只填 model/key 时与 sim.llm 的设置页历史行为一致：走 legacy 接口；
+    # 只填 base 时 model 取该接口自己的默认模型，绝不继承全局 OVERRIDE_MODEL。
+    base = raw_base or (legacy_base if (raw_model or raw_key) else default_base)
+    if not base:
+        base = legacy_base or default_base
+    if raw_model:
+        model = raw_model
+    elif legacy_base and base.rstrip("/") == legacy_base.rstrip("/"):
+        model = legacy_model
+    else:
+        model = default_model or legacy_model
+    return {
+        "base": base,
+        "model": model,
+        "key": raw_key,
+        # 显式标记快照完整，方便诊断“是否仍在使用原版全局配置”。
+        "source": "ashare",
+    }
+
+
+@contextmanager
+def _ashare_model_scope(snapshot: dict | None = None):
+    """在当前回测上下文固定 base、model 和 key，子局复用批次快照。"""
+
+    active = _ASHARE_MODEL_CFG_CTX.get()
+    if snapshot is None and isinstance(active, dict):
+        # 批量入口已经固定快照：子局直接复用，绝不逐局重读磁盘配置。
+        snapshot = active
+    if snapshot is None:
+        snapshot = _ashare_model_config_snapshot()
+    from sim import llm
+
+    token = _ASHARE_MODEL_CFG_CTX.set(snapshot)
+    try:
+        with llm.use_model_config(
+            base=snapshot["base"], model=snapshot["model"], key=snapshot["key"],
+        ):
+            yield
+    finally:
+        _ASHARE_MODEL_CFG_CTX.reset(token)
+
+
+def _clean_live_payload(payload: Any) -> Any:
+    """R2-P0-5：发布前递归清洗 live_episode 的非有限浮点。"""
+    if not isinstance(payload, dict):
+        return _json_safe(payload)
+    cleaned = dict(payload)
+    if "live_episode" in cleaned:
+        cleaned["live_episode"] = _json_safe(cleaned.get("live_episode"))
+    return cleaned
+
+
+def _coerce_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    """严格整数收敛：布尔/None/字符串/浮点等非法类型全部回退默认值。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return int(default)
+    out = int(value)
+    if minimum is not None and out < minimum:
+        out = int(minimum)
+    return out
+
+
+def _try_os_lock(fd: int) -> bool:
+    """在已打开句柄上尝试非阻塞 OS 级排他锁；失败/被占用统一返回 False。"""
+    try:
+        if os.name == "nt":                 # pragma: no cover - Windows 分支
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:                                # pragma: no cover - POSIX 分支
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (OSError, IOError):
+        return False
+
+
+def _unlock_os_fd(fd: int) -> None:
+    """尽力释放 OS 锁；即使平台不支持也必须让调用方继续关闭句柄。"""
+    try:
+        if os.name == "nt":                 # pragma: no cover - Windows 分支
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:                                # pragma: no cover - POSIX 分支
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except (OSError, IOError):
+        pass
+
+
+class _RunLock:
+    """持有打开文件句柄的 OS 级跨进程锁。
+
+    锁的生命周期与进程绑定：进程存活期间即使锁文件 mtime 很旧也绝不会被
+    其他进程“按超时抢走”；进程崩溃时由 OS 自动释放。``release`` 只解锁并
+    关闭自己的句柄，绝不删除锁文件（删除可能误删其他进程刚创建的锁）。
+    """
+
+    def __init__(self, path: Path, fd: int) -> None:
+        self.path = Path(path)
+        self.fd: int | None = int(fd)
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        try:
+            _unlock_os_fd(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                _LOG.warning("关闭 A 股回测锁句柄失败：%s", self.path, exc_info=True)
+
+
+# 兼容旧测试/调用方对锁类名的引用。
+_AShareRunLock = _RunLock
+
+
+def _run_lock_path(episodes_dir: Path) -> Path:
+    return Path(episodes_dir) / ASHARE_RUN_LOCK_NAME
+
+
+def _lock_is_stale(path: Path, stale_after: float) -> bool:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return False
+    return (time.time() - float(mtime)) > max(0.0, float(stale_after))
+
+
+def acquire_run_lock(
+    episodes_dir: Path,
+    *,
+    timeout: float = RUN_LOCK_TIMEOUT_SEC,
+    stale_after: float = RUN_LOCK_STALE_SEC,
+) -> _RunLock | None:
+    """真实非阻塞地抢占 ``.ashare_run.lock`` 的 OS 排他锁。
+
+    以打开句柄上的 ``msvcrt.locking``/``fcntl.flock`` 为准：进程存活时永不
+    按 mtime 判定陈旧；只有超时或确实被其他进程持锁才返回 ``None``。
+    ``stale_after`` 仅为兼容旧调用签名保留，不再参与锁归属判断。
+    """
+    path = _run_lock_path(episodes_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        fd: int | None = None
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+            continue
+        if not _try_os_lock(fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+            continue
+        try:
+            holder = json.dumps(
+                {"pid": os.getpid(), "created_at": time.time()},
+                ensure_ascii=False,
+            )
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, holder.encode("utf-8"))
+            os.fsync(fd)
+        except Exception:
+            # 初始化元数据失败绝不残留“半持锁”状态：解锁并关闭本句柄。
+            try:
+                _unlock_os_fd(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+        return _RunLock(path, fd)
+
+
+def ashare_run_lock_held(
+    episodes_dir: Path,
+    *,
+    stale_after: float = RUN_LOCK_STALE_SEC,
+) -> bool:
+    """以真实非阻塞抢锁探测跨进程锁是否被活跃进程占用。
+
+    绝不能只看文件是否存在：``release`` 会保留锁文件，只有 OS 锁仍被其他
+    进程持有才算“占用”。``stale_after`` 仅为签名兼容保留。
+    """
+    path = _run_lock_path(episodes_dir)
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        acquired = _try_os_lock(fd)
+        if not acquired:
+            return True
+        _unlock_os_fd(fd)
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _reserve_episode_slot(
+    episodes_dir: Path,
+    episode_id: str,
+    *,
+    stale_after: float = RUN_LOCK_STALE_SEC,
+) -> Path | None:
+    """为 episode_id 做原子占位，避免多进程同时分配到同一编号。"""
+    path = Path(episodes_dir) / f".{episode_id}.reserve"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        if not _lock_is_stale(path, stale_after):
+            return None
+        try:
+            path.unlink()
+        except OSError:
+            return None
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except OSError:
+            return None
+    except OSError:
+        return None
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _release_episode_slot(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        _LOG.warning("释放 episode 占位失败：%s", path, exc_info=True)
+
+
 def _install_plan_trace_capture(inner: Any, holder: dict) -> None:
     """P1-D: keep the FIRST plan trace and collect later rezone traces separately.
 
@@ -282,6 +669,16 @@ def _install_plan_trace_capture(inner: Any, holder: dict) -> None:
     def _plan_with_trace(warmup, _orig=original, _inner=inner):
         result = _orig(warmup)
         holder["plan"] = result
+        try:
+            up = float(getattr(result, "upper", 0.0) or 0.0)
+            lo = float(getattr(result, "lower", 0.0) or 0.0)
+            if math.isfinite(up) and math.isfinite(lo) and up > 0 and lo > 0 and up > lo:
+                # inner.plan 接收的是已归一化 warmup，其返回值天然是 100 基准。
+                holder["current_zone"] = {
+                    "upper": up, "lower": lo, "price_unit": "normalized",
+                }
+        except (TypeError, ValueError, OverflowError):
+            pass
         trace = _trim_trace(getattr(_inner, "last_trace", None))
         if trace is not None:
             if holder.get("initial") is None:
@@ -297,13 +694,17 @@ def _install_plan_trace_capture(inner: Any, holder: dict) -> None:
 
 
 def _attach_rezone_trace_bar_indices(ep_dict: dict) -> None:
-    """P2-rezone-gate: write causal ``bar_index`` onto saved rezone traces.
+    """P0-3: 按完整 plan 触发事件序列精确绑定 trace 因果坐标。
 
-    ``plan_trace_holder["rezones"]`` records traces in call order, while the
-    episode records one ``event == "rezone"`` step per event.  Mapping them in
-    order lets the UI show only rezone traces already reached by the current
-    bar.  Traces without a matching step keep no ``bar_index`` so the frontend
-    fails closed and hides them rather than leaking future plans.
+    ``plan()`` 每次调用最多产生一个紧随其后的时间线事件：
+    ``skip`` / ``init_zone`` / ``rezone``。只收集 init_zone/rezone 并从末尾
+    zip 会在 ``skip@19 -> init_zone@25 -> skip@32 -> rezone@41`` 这类序列上
+    整体错位。这里把三类事件全部按步骤顺序收集，再与
+    ``[plan_trace, *rezone_traces]`` 顺序一一对应，写入
+    ``bar_index`` / ``step_index`` / ``event_type``。
+
+    缺初始 trace 的旧回放：第一条事件属于初始 plan，直接跳过，剩余 trace
+    仍按顺序对齐。对不上的 trace 保持缺省坐标，前端 fail-closed 隐藏。
     """
     if not isinstance(ep_dict, dict):
         return
@@ -314,22 +715,50 @@ def _attach_rezone_trace_bar_indices(ep_dict: dict) -> None:
     steps = ep_dict.get("steps")
     if not isinstance(traces, list) or not traces or not isinstance(steps, list):
         return
-    indices: list[int] = []
-    for step in steps:
-        if not isinstance(step, dict) or step.get("event") != "rezone":
+    # 完整 plan 触发事件序列：skip / init_zone / rezone，按步骤顺序。
+    zone_events: list[dict] = []
+    for pos, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        event = str(step.get("event") or "")
+        if event not in ("skip", "init_zone", "rezone"):
             continue
         raw_idx = step.get("bar_index")
         if isinstance(raw_idx, bool):
             continue
         try:
-            idx = int(raw_idx)
+            bar_index = int(raw_idx)
         except (TypeError, ValueError, OverflowError):
             continue
-        if idx >= 0:
-            indices.append(idx)
-    for trace, idx in zip(traces, indices):
-        if isinstance(trace, dict) and trace.get("bar_index") is None:
-            trace["bar_index"] = idx
+        if bar_index < 0:
+            continue
+        zone_events.append({
+            "event": event,
+            "bar_index": bar_index,
+            "step_index": pos,
+        })
+    if not zone_events:
+        return
+
+    initial_trace = meta.get("plan_trace")
+    trace_seq: list[dict] = []
+    if isinstance(initial_trace, dict):
+        trace_seq.append(initial_trace)
+    else:
+        # 初始 trace 缺失时，第一条事件一定是初始 plan 的产物。
+        zone_events = zone_events[1:]
+    for item in traces:
+        if isinstance(item, dict):
+            trace_seq.append(item)
+
+    # 顺序对齐（绝不从末尾 zip）：每条 trace 只绑定它真正触发的那一步。
+    usable = min(len(trace_seq), len(zone_events))
+    if usable <= 0:
+        return
+    for trace, event in zip(trace_seq[:usable], zone_events[:usable]):
+        trace["bar_index"] = int(event["bar_index"])
+        trace["step_index"] = int(event["step_index"])
+        trace["event_type"] = str(event["event"])
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -772,6 +1201,48 @@ def _card_zone(plan: Any, win: pd.DataFrame | None) -> dict | None:
         if math.isfinite(up) and math.isfinite(lo) and up > lo:
             return {"upper": up, "lower": lo}
     return None
+
+
+def _normalize_card_zone(zone: Any, anonymizer: EpisodeAnonymizer) -> dict | None:
+    """把经验卡检索区间统一到 100 基准归一化价格。
+
+    P1-3：引擎 ``pre_zone`` / 同步回调给的是真实元价（如 9~11），而抽卡
+    所用的 60m 窗口已被 anonymizer 归一化（收盘价 ~100）。若直接混用，
+    ``zone_pos`` 会严重错位。带 ``price_unit="real"`` 的区间必须先
+    ``scale_price``；已标记 normalized 的 plan 区间则原样使用。
+    """
+    if not isinstance(zone, dict):
+        return None
+    try:
+        up = float(zone.get("upper"))
+        lo = float(zone.get("lower"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(up) and math.isfinite(lo) and up > lo > 0.0):
+        return None
+    unit = str(zone.get("price_unit") or "normalized").strip().lower()
+    if unit != "normalized":
+        try:
+            up = float(anonymizer.scale_price(up))
+            lo = float(anonymizer.scale_price(lo))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not (math.isfinite(up) and math.isfinite(lo) and up > lo > 0.0):
+        return None
+    return {"upper": up, "lower": lo}
+
+
+def _card_provider_zone(
+    current_zone: Any,
+    plan: Any,
+    win: pd.DataFrame | None,
+    anonymizer: EpisodeAnonymizer,
+) -> dict | None:
+    """抽卡区间优先级：引擎真实区间（先归一化）> plan 区间 > 滚动高低点。"""
+    zone = _normalize_card_zone(current_zone, anonymizer)
+    if zone is not None:
+        return zone
+    return _card_zone(plan, win)
 
 
 def _render_single_trading_card(card: dict, index: int = 1) -> str:
@@ -1571,13 +2042,17 @@ def _ask_ai_keep_ashare(
             return None
         if _card_source_state(c) == "legacy" and allow_legacy is False:
             return None
-        rendered = _render_single_trading_card(c, n)
-        if audit_card_payload(
-            c,
-            rendered,
-            forbidden_codes=forbidden_codes,
-            forbidden_names=forbidden_names,
-        ):
+        try:
+            rendered = _render_single_trading_card(c, n)
+            if audit_card_payload(
+                c,
+                rendered,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=forbidden_names,
+            ):
+                return None
+        except Exception:
+            # 单张卡渲染/审计异常同样整体降级为确定性保留。
             return None
         lines.append(rendered[:1400])
     system = (
@@ -1589,19 +2064,28 @@ def _ask_ai_keep_ashare(
     try:
         txt, _ = llm.chat(system, "\n\n".join(lines), max_tokens=2048, temperature=0.3)
         data = llm.extract_json(txt)
-        nums = data.get("keep", []) if isinstance(data, dict) else []
     except Exception:
+        return None
+    # R2-P0-3: keep 必须是“非空合法整数列表”。旧代码在 try 之外直接迭代
+    # ``data.get("keep", [])``，遇到 ``{"keep": null}`` 会抛 TypeError 并中断
+    # 整个压缩流程；这里任何非法形态都整体降级为确定性保留。
+    if not isinstance(data, dict):
+        return None
+    nums = data.get("keep")
+    if not isinstance(nums, list) or not nums:
         return None
     ids: list[Any] = []
     for x in nums:
-        try:
-            idx = int(x) - 1
-        except (TypeError, ValueError):
-            continue
-        if 0 <= idx < len(side_cards):
-            cid = side_cards[idx].get("card_id")
-            if cid not in ids:
-                ids.append(cid)
+        if isinstance(x, bool) or not isinstance(x, int):
+            return None
+        idx = int(x) - 1
+        if not (0 <= idx < len(side_cards)):
+            return None
+        cid = side_cards[idx].get("card_id")
+        if cid is None:
+            return None
+        if cid not in ids:
+            ids.append(cid)
     return ids or None
 
 
@@ -1670,8 +2154,9 @@ def maybe_compress_ashare_cards(
     cards_dir = Path(cards_dir)
     safe = _safe_cycle(cycle)
     path = cards_dir / f"{safe}.jsonl"
-    trigger = max(1, int(trigger))
-    keep = max(0, int(keep))
+    # R2-P0-3：调用方可能传入 None/非法值；严格收敛为安全整数，绝不抛异常。
+    trigger = _coerce_int(trigger, COMPRESS_TRIGGER, minimum=1)
+    keep = _coerce_int(keep, COMPRESS_KEEP, minimum=0)
     as_of = int(as_of_date) if as_of_date is not None else None
     source_filter = str(source_filter).strip().lower() if source_filter else None
     # AI compression must never receive Dummy cards: an explicit allow_ai run
@@ -1741,16 +2226,26 @@ def maybe_compress_ashare_cards(
                 if len(side_cards) < trigger:
                     sides[side_key] = {"before": len(side_cards), "kept": len(side_cards)}
                     continue
-                kept, dropped, how = _keep_ashare_side(
-                    side_cards, keep, name, allow_ai=allow_ai,
-                    forbidden_codes=forbidden_codes,
-                    forbidden_names=forbidden_names,
-                    as_of_date=as_of,
-                    allow_legacy=allow_legacy,
-                )
+                try:
+                    kept, dropped, how = _keep_ashare_side(
+                        side_cards, keep, name, allow_ai=allow_ai,
+                        forbidden_codes=forbidden_codes,
+                        forbidden_names=forbidden_names,
+                        as_of_date=as_of,
+                        allow_legacy=allow_legacy,
+                    )
+                except Exception as exc:
+                    # R2-P0-3：AI 压缩任何异常都降级为确定性保留，绝不中断写卡。
+                    kept, dropped, how = _fallback_keep_ashare(side_cards, keep)
+                    how = f"fallback(异常:{type(exc).__name__})"
                 for c in dropped:
                     dropped_ids.add(id(c))
-                archive_rows.extend(dropped)
+                for c in dropped:
+                    archived = dict(c)
+                    # R2-P0-9: 记录触发压缩的截面，供更早截面按时间视图回溯检索。
+                    if as_of is not None:
+                        archived["archived_at_as_of"] = int(as_of)
+                    archive_rows.append(archived)
                 changed = True
                 sides[side_key] = {"before": len(side_cards), "kept": len(kept),
                                    "dropped": len(dropped), "how": how}
@@ -1817,6 +2312,24 @@ def _pick_ashare_trading_cards_text(
     cards_dir = Path(cards_dir)
     # 活跃卡读取必须过滤已归档 card_id，防止崩溃残影复活。
     raw = _load_active_trading_cards(cards_dir, cycle)
+    # R2-P0-9：更晚截面触发的压缩归档，在更早截面检索时必须仍可见。
+    # 只纳入 archived_at_as_of 严格晚于查询 cutoff 的原卡，并按 card_id 去重。
+    seen_raw_ids = {
+        c.get("card_id") for c in raw if isinstance(c, dict) and c.get("card_id") is not None
+    }
+    archive_path = cards_dir / "compressed_out" / f"{_safe_cycle(cycle)}.jsonl"
+    for archived in _load_jsonl(archive_path):
+        if not isinstance(archived, dict):
+            continue
+        archived_at = _to_date_int(archived.get("archived_at_as_of"))
+        if archived_at is None or archived_at <= cutoff:
+            continue
+        cid = archived.get("card_id")
+        if cid is not None:
+            if cid in seen_raw_ids:
+                continue
+            seen_raw_ids.add(cid)
+        raw.append(archived)
     source_filter = str(source_filter).strip().lower() if source_filter else None
     if allow_legacy is None:
         # 兼容历史卡：无来源标记的旧卡只有 AI 侧默认可信；dummy 侧严格拒绝。
@@ -2026,7 +2539,9 @@ def _extract_ashare_trading_cards(
         norm_pre_state = _norm_pre_state_for_card(raw_pre, anonymizer, extra)
 
         scaled_dec = _norm_decision_for_card(dec, anonymizer)
-        zone_raw = extra.get("zone") or {}
+        # B-P1-3：决策发生时引擎的“当前有效区间”在 extra.pre_zone；
+        # extra.zone 是决策后的快照，仅在缺少 pre_zone 的旧局里回退。
+        zone_raw = extra.get("pre_zone") or extra.get("zone") or {}
         zone = {}
         if zone_raw.get("upper") and zone_raw.get("lower"):
             zone = {
@@ -2223,14 +2738,17 @@ def _build_chart_payload(df_60m: pd.DataFrame, df_1d: pd.DataFrame, start_index:
         "bars_1d": bars_1d,
         "start_index": int(start_index),
         "warmup_len": int(start_index),
+        # B-P1-5：显式声明坐标口径为真实价，前端不再对 84~92 元真实价做启发式误判。
+        "price_unit": "real",
     }
 
 
-def _append_episode_csv(ep_dict: dict, csv_path: Path) -> None:
+def _episode_csv_row(ep_dict: dict) -> dict:
+    """把一局合法 episode JSON 映射为 episodes.csv 的固定列行。"""
     meta = ep_dict.get("meta") or {}
     fe = meta.get("forward_eval") or {}
     steps = ep_dict.get("steps") or []
-    row = {
+    return {
         "episode_id": ep_dict["episode_id"],
         "split": meta.get("split", ""),
         "as_of_date": meta.get("as_of_date", ""),
@@ -2260,14 +2778,138 @@ def _append_episode_csv(ep_dict: dict, csv_path: Path) -> None:
         "calls": meta.get("calls", 0),
         "audit_ok": bool((meta.get("audit") or {}).get("passed", True)),
     }
+
+
+def _resolve_episodes_csv(episodes_dir: Path, episodes_csv: Path | None) -> Path:
+    """CSV 路径跟随产物目录：显式传入优先，否则默认落在该目录下。
+
+    避免测试/调用方只 patch ``EPISODES_DIR`` 时把 CSV 写回模块级默认的
+    生产目录；生产环境两者本就同目录，行为不变。
+    """
+    if episodes_csv is not None:
+        return Path(episodes_csv)
+    default_csv = Path(EPISODES_CSV)
+    episode_root = Path(episodes_dir)
+    if default_csv.parent == episode_root:
+        return default_csv
+    return episode_root / "episodes.csv"
+
+
+def _read_episode_csv_rows(csv_path: Path) -> tuple[dict[str, dict], list[str]]:
+    """读取现有 CSV（按 episode_id 幂等去重，保留首次出现顺序）。"""
+    rows_by_id: dict[str, dict] = {}
+    order: list[str] = []
+    if not Path(csv_path).exists():
+        return rows_by_id, order
+    try:
+        with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as fh:
+            for old in csv.DictReader(fh):
+                if not isinstance(old, dict):
+                    continue
+                old_id = str(old.get("episode_id") or "").strip()
+                if not old_id:
+                    continue
+                if old_id not in rows_by_id:
+                    order.append(old_id)
+                rows_by_id[old_id] = old
+    except (OSError, UnicodeError, csv.Error):
+        return {}, []
+    return rows_by_id, order
+
+
+def _write_episode_csv(
+    csv_path: Path,
+    rows_by_id: dict[str, dict],
+    order: list[str],
+) -> None:
+    """唯一临时文件 + flush/fsync + os.replace 原子重写整份 CSV。"""
+    csv_path = Path(csv_path)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = csv_path.with_name(
+        f".{csv_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with tmp.open("w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+            # 幂等重写：完整文件始终输出且只输出一份表头。
+            w.writeheader()
+            for old_id in order:
+                w.writerow(rows_by_id[old_id])
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, csv_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _backfill_episode_csv(episodes_dir: Path, csv_path: Path) -> int:
+    """P0-1：用已提交的合法 episode JSON 补齐 CSV 缺失行。
+
+    先验证 episode 结构和 CSV 行，再按 episode_id 去重。
+    批量启动（持锁）与 ``update_summary_json`` 都调用本函数，确保进程在
+    “JSON 已落盘、CSV 尚未写入”之间中断后，下一次启动自动补齐。
+    """
+    episodes_dir = Path(episodes_dir)
+    csv_path = Path(csv_path)
+    valid: dict[str, dict] = {}
+    if episodes_dir.exists():
+        for path in sorted(episodes_dir.glob("*.json")):
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            ep_id = data.get("episode_id")
+            if not isinstance(ep_id, str) or not ep_id.strip():
+                continue
+            if not isinstance(data.get("steps"), list) or not isinstance(data.get("meta"), dict):
+                continue
+            try:
+                row = _episode_csv_row(data)
+                numeric_fields = (
+                    "upper", "lower", "atr", "gross_R", "cost_R", "net_R", "result_R",
+                    "excess_5d", "excess_10d", "excess_20d",
+                    "prompt_tokens", "completion_tokens", "calls",
+                )
+                if any(row[key] != "" and not math.isfinite(float(row[key])) for key in numeric_fields):
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            ep_id = ep_id.strip()
+            row["episode_id"] = ep_id
+            valid[ep_id] = row
+    with _csv_lock:
+        rows_by_id, order = _read_episode_csv_rows(csv_path)
+        added = 0
+        for ep_id, row in valid.items():
+            if ep_id in rows_by_id:
+                continue
+            rows_by_id[ep_id] = row
+            order.append(ep_id)
+            added += 1
+        if added:
+            _write_episode_csv(csv_path, rows_by_id, order)
+    return added
+
+
+def _append_episode_csv(ep_dict: dict, csv_path: Path) -> None:
+    row = _episode_csv_row(ep_dict)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with _csv_lock:
-        is_new = not csv_path.exists()
-        with csv_path.open("a", encoding="utf-8-sig", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
-            if is_new:
-                w.writeheader()
-            w.writerow(row)
+        # R2-P0-8：按 episode_id 幂等去重 + 原子重写，同 ID 绝不落两条记录。
+        rows_by_id, order = _read_episode_csv_rows(csv_path)
+        ep_id = str(row["episode_id"])
+        if ep_id not in rows_by_id:
+            order.append(ep_id)
+        rows_by_id[ep_id] = row
+        _write_episode_csv(csv_path, rows_by_id, order)
 
 
 def _log_selection_skip(
@@ -2347,6 +2989,29 @@ def _is_unsellable_deferred(ep: dict) -> bool:
     return outcome in ("跌停无法卖出", "数据结束未平仓(不可卖)") or "不可卖" in outcome
 
 
+def _terminal_position_display(
+    terminal_status: Any,
+    outcome: Any,
+    net_r: Any,
+) -> tuple[str, int, str]:
+    """终态持仓展示口径：直接消费 terminal_status，绝不把所有 done 都当已平仓。"""
+    terminal = str(terminal_status or "").strip().lower()
+    outcome_text = str(outcome or "完成")
+    nr = net_r
+    nr_txt = (
+        f" ({float(nr):+.2f}R)"
+        if isinstance(nr, (int, float)) and not isinstance(nr, bool) and math.isfinite(float(nr))
+        else ""
+    )
+    if terminal == "open_unsellable":
+        return "unsellable", 100, f"持仓不可卖 · {outcome_text}{nr_txt}"
+    if terminal == "unfilled":
+        return "flat", 0, f"未成交结束 · {outcome_text}{nr_txt}"
+    if terminal == "exited":
+        return "closed", 0, f"已平仓 · {outcome_text}{nr_txt}"
+    return "flat", 0, outcome_text
+
+
 def ashare_environment_stats(episodes: list[dict]) -> list[dict]:
     """P2: group traded episodes by decider/split/measure/cycle/action/regime/bucket.
 
@@ -2422,6 +3087,7 @@ def update_summary_json(
     summary_path: Path | None = None,
     cards_dir: Path | None = None,
     selection_cards_dir: Path | None = None,
+    episodes_csv: Path | None = None,
 ) -> dict:
     """汇总全部已落盘 A 股回测局（Train vs Test 对比与经验卡数量）。"""
     # 默认值必须在调用时解析：若在 def 时绑定模块全局，运行期 patch
@@ -2433,7 +3099,17 @@ def update_summary_json(
         Path(selection_cards_dir) if selection_cards_dir is not None
         else SELECTION_CARDS_DIR
     )
+    episodes_csv = (
+        Path(episodes_csv) if episodes_csv is not None
+        else Path(episodes_dir) / "episodes.csv"
+    )
     with _summary_lock:
+        # P0-1：JSON 已落盘但进程在写 CSV 前中断时，汇总刷新顺带补齐缺行；
+        # 严格按 episode_id 幂等去重，多次调用不会产生重复记录。
+        try:
+            _backfill_episode_csv(episodes_dir, episodes_csv)
+        except Exception:
+            _LOG.exception("补齐 episodes.csv 失败（已隔离）：%s", episodes_dir)
         episodes: list[dict] = []
         seen_episode_ids: set[str] = set()
         if episodes_dir.exists():
@@ -2526,6 +3202,21 @@ def update_summary_json(
             by_decider_items.setdefault(dec, []).append(e)
         by_decider = {dec: _agg(items) for dec, items in sorted(by_decider_items.items())}
 
+        # A-P1-7：训练/测试 × AI/Dummy 分开聚合，避免样本外测试把
+        # Dummy 与 AI 混在同一个胜率/净R 里。
+        by_split_decider_items: dict[str, list[dict]] = {}
+        for e in episodes:
+            meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+            split_name = str(meta.get("split") or "unknown").strip() or "unknown"
+            dec_name = str(meta.get("decider") or "unknown").strip() or "unknown"
+            by_split_decider_items.setdefault(
+                f"{split_name}_{dec_name}", [],
+            ).append(e)
+        by_split_decider = {
+            name: _agg(items)
+            for name, items in sorted(by_split_decider_items.items())
+        }
+
         entered_total = _entries(episodes)
         censored_total = sum(1 for e in episodes if _is_unsellable_deferred(e))
         summary = {
@@ -2535,6 +3226,7 @@ def update_summary_json(
             "train": _agg(train_eps),
             "test": _agg(test_eps),
             "by_decider": by_decider,
+            "by_split_decider": by_split_decider,
             "ashare_environment_stats": ashare_environment_stats(episodes),
             "entry_rate": round(entered_total / len(episodes), 4) if episodes else None,
             "unsellable_deferred": censored_total,
@@ -2602,7 +3294,7 @@ def _run_ashare_episode_inner(
         Path(selection_cards_dir) if selection_cards_dir is not None
         else SELECTION_CARDS_DIR
     )
-    episodes_csv = Path(episodes_csv) if episodes_csv is not None else EPISODES_CSV
+    episodes_csv = _resolve_episodes_csv(episodes_dir, episodes_csv)
     summary_json = Path(summary_json) if summary_json is not None else SUMMARY_JSON
 
     def _stop(status: str) -> None:
@@ -2613,7 +3305,9 @@ def _run_ashare_episode_inner(
         if live_cb is None:
             return
         try:
-            live_cb(payload)
+            # R2-P0-5：所有实时回调在发布前递归清洗 NaN/Inf，保证浏览器端
+            # JSON 严格可解析（net_R/ATR/收益在极端行情下可能是非有限浮点）。
+            live_cb(_clean_live_payload(payload))
         except Exception:
             pass
 
@@ -2624,6 +3318,9 @@ def _run_ashare_episode_inner(
         raise InterruptedError("training stop requested")
 
     as_of = int(as_of_date)
+    # B-P1-2 / C-P1-7：选股（含数据加载）前都先响应停止请求。
+    if _check_stopped():
+        raise InterruptedError("training stop requested")
     pool = build_candidate_pool(cache, as_of, rng)
     raw_pool_candidates = [
         {
@@ -2682,7 +3379,10 @@ def _run_ashare_episode_inner(
                     "market_summary": pool.get("market_summary") or {},
                 },
                 "audit": {"passed": True, "violations": [], "checks_run": 0},
-                "chart": {"bars_60m": [], "bars_1d": [], "start_index": 0, "warmup_len": 0},
+                "chart": {
+                    "bars_60m": [], "bars_1d": [], "start_index": 0,
+                    "warmup_len": 0, "price_unit": "real",
+                },
             },
         },
     })
@@ -2723,10 +3423,40 @@ def _run_ashare_episode_inner(
         forbidden_codes=forbidden_codes,
         forbidden_names=audit_names,
     )
+    if _check_stopped():
+        raise InterruptedError("training stop requested")
     sel_res = selector.select(pool, sel_cards_txt)
 
     chosen_alias = str(sel_res.get("select", "skip"))
+    sel_status = str(sel_res.get("status") or "").strip().lower()
     if chosen_alias == "skip":
+        # C-P1-8：模型调用/解析/审计失败绝不能被当成“AI 主动跳过”静默吞掉。
+        if sel_status in ("llm_error", "parse_error", "audit_blocked"):
+            detail = str(
+                sel_res.get("error_detail")
+                or sel_res.get("thesis")
+                or sel_status
+            )
+            violations = sel_res.get("audit_violations") or []
+            if violations:
+                detail = f"{detail} | violations={violations[:5]}"
+            _log_selection_skip(
+                episodes_dir,
+                as_of_date=as_of,
+                split=split,
+                regime=pool.get("market_regime") or "",
+                reason=f"[{sel_status}] {detail}",
+                decider=decider_name,
+                candidates_seen=len(pool.get("candidates") or []),
+            )
+            if status_out is not None:
+                status_out["status"] = "selector_error"
+                status_out["errors"] = int(status_out.get("errors", 0) or 0) + 1
+                status_out["selector_status"] = sel_status
+                status_out["last_error"] = f"selector {sel_status}: {detail}"
+                status_out["error"] = status_out["last_error"]
+            _stop("selector_error")
+            return None
         _log_selection_skip(
             episodes_dir,
             as_of_date=as_of,
@@ -2824,7 +3554,10 @@ def _run_ashare_episode_inner(
                     "trace": _trim_trace(sel_res.get("trace")),
                 },
                 "audit": {"passed": True, "violations": [], "checks_run": 1},
-                "chart": {"bars_60m": [], "bars_1d": [], "start_index": 0, "warmup_len": 0},
+                "chart": {
+                    "bars_60m": [], "bars_1d": [], "start_index": 0,
+                    "warmup_len": 0, "price_unit": "real",
+                },
             },
         },
     })
@@ -2859,6 +3592,8 @@ def _run_ashare_episode_inner(
     start_date = before_tds[max(0, len(before_tds) - n_back_days)]
     daily_start = before_tds[max(0, len(before_tds) - max(HIGH_CONTEXT_BARS + 50, 120))]
 
+    if _check_stopped():
+        raise InterruptedError("training stop requested")
     if sync_fn is not None:
         sync_fn(code, start_date, end_date)
 
@@ -2867,6 +3602,22 @@ def _run_ashare_episode_inner(
     if df_60m is None or df_60m.empty:
         _stop("data_missing")
         return None
+    # A-P1-5/P1-1-offline：离线/no_sync 路径同样严格校验交易日历覆盖，缺数据
+    # 明确标 data_missing，而不是让残缺 60m 数据静默产出“完成局”。
+    if sync_fn is None:
+        expected_tds = [
+            int(d) for d in all_tds
+            if int(start_date) <= int(d) <= int(end_date)
+        ]
+        coverage_ok, coverage_reason = _offline_60m_coverage_ok(
+            cache, code, int(start_date), int(end_date),
+            expected_tds, df_60m,
+        )
+        if not coverage_ok:
+            if status_out is not None:
+                status_out["data_missing_reason"] = coverage_reason
+            _stop("data_missing")
+            return None
 
     # 找到 as_of_date 收盘后的第一根 60m K 线作为 start_index
     after_mask = df_60m["trade_date"].astype(int) > as_of
@@ -2944,7 +3695,16 @@ def _run_ashare_episode_inner(
             try:
                 win60 = ctx
                 d1 = _daily_provider(win60)
-                zone = _card_zone(plan_trace_holder.get("plan"), win60)
+                # B-P1-3：优先使用引擎当前有效区间（pre_zone 同步值），
+                # 只有缺失时才回退到 plan() 结果/滚动高低点。
+                # P1-3：引擎回调的 pre_zone 是真实元价，必须先归一化到 100
+                # 基准；episode step.extra[pre_zone] 本身仍保留真实价供回放。
+                zone = _card_provider_zone(
+                    plan_trace_holder.get("current_zone"),
+                    plan_trace_holder.get("plan"),
+                    win60,
+                    anonymizer,
+                )
                 pre_state = None
                 if state is not None:
                     pos = getattr(state, "position", None)
@@ -3033,7 +3793,8 @@ def _run_ashare_episode_inner(
         transfer_fee=TRANSFER_FEE_BPS,
         slippage=SLIPPAGE_BPS,
     )
-    rules = AShareRules()
+    # A-P1-7：显式使用 A 股跳空成交 RR 风控下限。
+    rules = AShareRules(min_gap_fill_rr=MIN_GAP_FILL_RR)
 
     full_chart_payload = _build_chart_payload(df_60m, df_1d, start_index, as_of, trading_dates=all_tds)
     full_bars_60m = full_chart_payload.get("bars_60m") or []
@@ -3111,6 +3872,9 @@ def _run_ashare_episode_inner(
                 "high_timeframe": "1d",
                 "decider": decider_name,
                 "model": model_name,
+                # B-P1-3：实时跟随以“引擎已观察到的真实 K 线”推进行情游标，
+                # 即使当前棒没有产生新决策步骤也不会卡在上一根。
+                "observed_bar_index": int(bar_idx),
                 "market_regime": pool.get("market_regime") or "",
                 "model_regime": sel_res.get("regime") or pool.get("market_regime") or "",
                 "calls": int(sel_usage.get("calls", 0)) + int(dec_usage.get("calls", 0)),
@@ -3139,6 +3903,7 @@ def _run_ashare_episode_inner(
                     "bars_1d": vis_1d,
                     "start_index": int(start_index),
                     "warmup_len": int(start_index),
+                    "price_unit": "real",
                 },
             },
         }
@@ -3169,6 +3934,38 @@ def _run_ashare_episode_inner(
         })
 
     def _on_engine_step(info: dict) -> None:
+        # B-P1-3：每次引擎步进后把“当前有效区间”同步给抽卡 provider。
+        # pre_zone 是决策发生前的真实区间，比 plan() 缓存更贴近引擎状态。
+        try:
+            # 只消费本次步进新增的步骤：旧步骤的 pre_zone 会覆盖刚刚生效的
+            # rezone/补定区，造成抽卡上下文滞后。
+            steps_seen = info.get("new_steps") or []
+            for step_seen in reversed(steps_seen):
+                if not isinstance(step_seen, dict):
+                    continue
+                extra_seen = step_seen.get("extra")
+                pre_zone = extra_seen.get("pre_zone") if isinstance(extra_seen, dict) else None
+                if isinstance(pre_zone, dict):
+                    up_sync = pre_zone.get("upper")
+                    lo_sync = pre_zone.get("lower")
+                    if (
+                        isinstance(up_sync, (int, float))
+                        and isinstance(lo_sync, (int, float))
+                        and not isinstance(up_sync, bool)
+                        and not isinstance(lo_sync, bool)
+                        and math.isfinite(float(up_sync))
+                        and math.isfinite(float(lo_sync))
+                        and float(up_sync) > float(lo_sync) > 0
+                    ):
+                        plan_trace_holder["current_zone"] = {
+                            "upper": float(up_sync),
+                            "lower": float(lo_sync),
+                            # pre_zone 是真实元价；_card_provider 会先 scale_price。
+                            "price_unit": "real",
+                        }
+                    break
+        except Exception:
+            pass
         if live_cb is None:
             return
         ev = str(info.get("event") or "")
@@ -3217,11 +4014,11 @@ def _run_ashare_episode_inner(
                 t1_locked_now = bar_td <= entry_td
 
         if info.get("done") and info.get("outcome"):
-            pos_status = "closed"
-            pos_pct = 0
-            nr_val = info.get("net_R")
-            nr_txt = f" ({float(nr_val):+.2f}R)" if isinstance(nr_val, (int, float)) and math.isfinite(float(nr_val)) else ""
-            pos_summary = f"已平仓 · {info.get('outcome')}{nr_txt}"
+            pos_status, pos_pct, pos_summary = _terminal_position_display(
+                info.get("terminal_status"),
+                info.get("outcome"),
+                info.get("net_R"),
+            )
         elif pos_now is not None:
             half = bool(pos_now.get("half_closed"))
             pos_status = "half" if half else "full"
@@ -3279,6 +4076,7 @@ def _run_ashare_episode_inner(
             "episode_calls": int(sel_usage.get("calls", 0)) + int(dec_usage.get("calls", 0)),
             "episode_prompt_tokens": int(sel_usage.get("prompt_tokens", 0)) + int(dec_usage.get("prompt", 0)),
             "episode_completion_tokens": int(sel_usage.get("completion_tokens", 0)) + int(dec_usage.get("completion", 0)),
+            "terminal_status": str(info.get("terminal_status") or ""),
             "live_episode": _build_live_episode_snapshot(
                 bar_idx,
                 steps_now,
@@ -3325,7 +4123,8 @@ def _run_ashare_episode_inner(
         costs=costs,
         market_rules=rules,
         run_cfg=run_cfg,
-        on_step=_on_engine_step if live_cb is not None else None,
+        # 即使没有前端实时回调，也要通过 on_step 同步引擎当前区间给抽卡 provider。
+        on_step=_on_engine_step,
         stop_check=_check_stopped if stop_event is not None else None,
     )
 
@@ -3476,66 +4275,74 @@ def _run_ashare_episode_inner(
         and int(end_trade_date) <= int(TRAIN_END)
     )
     if can_save_cards:
-        t_cards = _extract_ashare_trading_cards(
-            ep_dict, df_60m, df_1d, anonymizer,
-            as_of_date=as_of, end_trade_date=end_trade_date, trading_dates=all_tds,
-            split=split,
-            source=decider_name,
-            sector_ctx=sector_ctx,
-            forbidden_codes=forbidden_codes,
-            forbidden_names=audit_names,
-        )
-        saved_trading_cards = _save_ashare_trading_cards(
-            t_cards, cards_dir,
-            allow_ai_compress=is_ai,
-            forbidden_codes=forbidden_codes,
-            forbidden_names=audit_names,
-            as_of_date=as_of,
-            source_filter=("ai" if is_ai else "dummy"),
-        )
+        # R2-P0-3：交易卡与选股卡写入各自容错——任何一侧（含压缩/归档）异常
+        # 都不得跳过另一侧写卡。
+        try:
+            t_cards = _extract_ashare_trading_cards(
+                ep_dict, df_60m, df_1d, anonymizer,
+                as_of_date=as_of, end_trade_date=end_trade_date, trading_dates=all_tds,
+                split=split,
+                source=decider_name,
+                sector_ctx=sector_ctx,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=audit_names,
+            )
+            saved_trading_cards = _save_ashare_trading_cards(
+                t_cards, cards_dir,
+                allow_ai_compress=is_ai,
+                forbidden_codes=forbidden_codes,
+                forbidden_names=audit_names,
+                as_of_date=as_of,
+                source_filter=("ai" if is_ai else "dummy"),
+            )
+        except Exception:
+            _LOG.exception("保存/压缩交易经验卡失败（已隔离）：%s", episode_id)
 
         # 选股卡额外要求未来收益已揭晓日期不超过训练期末尾。
         if int(available_at) <= int(TRAIN_END):
-            saved_ok = sel_store.save_card({
-                "card_id": f"selcard_{episode_id}",
-                "episode_id": episode_id,
-                # P1-B: read & write always bucket by the pool regime; the model's
-                # own regime is metadata only, so retrieval never misses the card.
-                "regime": pool["market_regime"],
-                "model_regime": sel_res.get("regime") or pool["market_regime"],
-                "source": decider_name,
-                "as_of_date": as_of,
-                "end_trade_date": end_trade_date,
-                "available_at": available_at,
-                "split": split,
-                "thesis": sel_res.get("thesis", ""),
-                "features": {
-                    "sector": sector,
+            try:
+                saved_ok = sel_store.save_card({
+                    "card_id": f"selcard_{episode_id}",
+                    "episode_id": episode_id,
+                    # P1-B: read & write always bucket by the pool regime; the model's
+                    # own regime is metadata only, so retrieval never misses the card.
+                    "regime": pool["market_regime"],
+                    "model_regime": sel_res.get("regime") or pool["market_regime"],
+                    "source": decider_name,
+                    "as_of_date": as_of,
+                    "end_trade_date": end_trade_date,
+                    "available_at": available_at,
+                    "split": split,
+                    "thesis": sel_res.get("thesis", ""),
+                    "features": {
+                        "sector": sector,
+                        "sector_rank": sec_rank,
+                        "sector_total": len(pool.get("industry_ranks") or []) or None,
+                        "sector_ret_20d": sector_ctx.get("sector_ret_20d"),
+                        "slice_tag": chosen.get("slice_tag"),
+                        "ret_5d": chosen.get("ret_5d"),
+                        "ret_20d": chosen.get("ret_20d"),
+                        "vol_ratio": chosen.get("vol_ratio"),
+                        "dist_ema20_atr": chosen.get("dist_ema20_atr"),
+                        "avg_amount_yi": chosen.get("avg_amount_yi"),
+                        "close_pos_20d": chosen.get("close_pos_20d"),
+                    },
+                    # 行业强弱与大盘摘要随卡持久化，检索时直接渲染，不再重算。
                     "sector_rank": sec_rank,
                     "sector_total": len(pool.get("industry_ranks") or []) or None,
                     "sector_ret_20d": sector_ctx.get("sector_ret_20d"),
-                    "slice_tag": chosen.get("slice_tag"),
-                    "ret_5d": chosen.get("ret_5d"),
-                    "ret_20d": chosen.get("ret_20d"),
-                    "vol_ratio": chosen.get("vol_ratio"),
-                    "dist_ema20_atr": chosen.get("dist_ema20_atr"),
-                    "avg_amount_yi": chosen.get("avg_amount_yi"),
-                    "close_pos_20d": chosen.get("close_pos_20d"),
-                },
-                # 行业强弱与大盘摘要随卡持久化，检索时直接渲染，不再重算。
-                "sector_rank": sec_rank,
-                "sector_total": len(pool.get("industry_ranks") or []) or None,
-                "sector_ret_20d": sector_ctx.get("sector_ret_20d"),
-                "market_summary": pool.get("market_summary") or {},
-                "forward_eval": forward_eval,
-                "excess_return_5d": forward_eval.get("excess_5d"),
-                "excess_return_20d": forward_eval.get("excess_20d"),
-                "net_R": ep_dict.get("net_R"),
-            }, compress_as_of_date=as_of,
-               forbidden_codes=forbidden_codes,
-               forbidden_names=audit_names)
-            if saved_ok:
-                saved_selection_cards = 1
+                    "market_summary": pool.get("market_summary") or {},
+                    "forward_eval": forward_eval,
+                    "excess_return_5d": forward_eval.get("excess_5d"),
+                    "excess_return_20d": forward_eval.get("excess_20d"),
+                    "net_R": ep_dict.get("net_R"),
+                }, compress_as_of_date=as_of,
+                   forbidden_codes=forbidden_codes,
+                   forbidden_names=audit_names)
+                if saved_ok:
+                    saved_selection_cards = 1
+            except Exception:
+                _LOG.exception("保存/压缩选股经验卡失败（已隔离）：%s", episode_id)
 
     if status_out is not None:
         status_out["status"] = "completed"
@@ -3581,33 +4388,36 @@ def run_ashare_episode(
         Path(selection_cards_dir) if selection_cards_dir is not None
         else SELECTION_CARDS_DIR
     )
-    episodes_csv = Path(episodes_csv) if episodes_csv is not None else EPISODES_CSV
+    episodes_csv = _resolve_episodes_csv(episodes_dir, episodes_csv)
     summary_json = Path(summary_json) if summary_json is not None else SUMMARY_JSON
     status = status_out if status_out is not None else {}
     status.setdefault("errors", 0)
     summary_dirty = False
     try:
-        result = _run_ashare_episode_inner(
-            cache,
-            as_of_date,
-            split=split,
-            episode_id=episode_id,
-            selector=selector,
-            decider_factory=decider_factory,
-            rng=rng,
-            sync_fn=sync_fn,
-            decider_name=decider_name,
-            model_name=model_name,
-            episodes_dir=episodes_dir,
-            cards_dir=cards_dir,
-            selection_cards_dir=selection_cards_dir,
-            episodes_csv=episodes_csv,
-            summary_json=summary_json,
-            save_cards_flag=save_cards_flag,
-            status_out=status,
-            live_cb=live_cb,
-            stop_event=stop_event,
-        )
+        # R2-P0-7：整局 AI 执行固定在 A 股独立模型配置的 contextvar 内，
+        # 与同进程原版实盘的全局覆盖彻底隔离。
+        with _ashare_model_scope():
+            result = _run_ashare_episode_inner(
+                cache,
+                as_of_date,
+                split=split,
+                episode_id=episode_id,
+                selector=selector,
+                decider_factory=decider_factory,
+                rng=rng,
+                sync_fn=sync_fn,
+                decider_name=decider_name,
+                model_name=model_name,
+                episodes_dir=episodes_dir,
+                cards_dir=cards_dir,
+                selection_cards_dir=selection_cards_dir,
+                episodes_csv=episodes_csv,
+                summary_json=summary_json,
+                save_cards_flag=save_cards_flag,
+                status_out=status,
+                live_cb=live_cb,
+                stop_event=stop_event,
+            )
         summary_dirty = bool(status.get("summary_dirty")) or result is not None
         return result
     except InterruptedError:
@@ -3618,6 +4428,7 @@ def run_ashare_episode(
         status["status"] = "error"
         status["errors"] = int(status.get("errors", 0) or 0) + 1
         status["error"] = f"{type(exc).__name__}: {exc}"
+        status["last_error"] = status["error"]
         summary_dirty = summary_dirty or bool(status.get("summary_dirty"))
         return None
     finally:
@@ -3625,6 +4436,7 @@ def run_ashare_episode(
             try:
                 update_summary_json(
                     episodes_dir, summary_json, cards_dir, selection_cards_dir,
+                    episodes_csv,
                 )
             except Exception:                       # 汇总失败绝不能掩盖本局结果
                 _LOG.exception("刷新 summary.json 失败：%s", episode_id)
@@ -3704,25 +4516,44 @@ def run_backtest_batch(
     live_cb: Callable[[dict], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> dict:
-    """批量入口：无论成功、异常还是被中断，都保证关闭 AShareCache 连接。"""
-    cache = AShareCache(cache_db)
-    try:
-        return _run_backtest_batch_impl(
-            cache,
-            split,
-            episodes,
-            decider=decider,
-            seed=seed,
-            no_sync=no_sync,
-            progress_cb=progress_cb,
-            live_cb=live_cb,
-            stop_event=stop_event,
+    """批量入口：跨进程锁 + 独立模型配置 + 无论成败都关闭 AShareCache。"""
+    episodes_dir = Path(EPISODES_DIR)
+    # P1-4-cfg：任务开始前一次性固定完整 A 股模型配置快照，整批复用。
+    model_snapshot = _ashare_model_config_snapshot()
+    lock = acquire_run_lock(episodes_dir)
+    if lock is None:
+        raise RuntimeError(
+            f"A 股回测产物目录已被其他进程占用：{episodes_dir}（{ASHARE_RUN_LOCK_NAME}）"
         )
-    finally:
+    try:
+        # P0-1：持锁启动时先补齐“JSON 已提交、CSV 缺行”的历史记录。
         try:
-            cache.close()
-        except Exception:                       # pragma: no cover - 已关闭/驱动异常
-            _LOG.exception("关闭 AShareCache 失败")
+            _backfill_episode_csv(
+                episodes_dir, _resolve_episodes_csv(episodes_dir, None),
+            )
+        except Exception:
+            _LOG.exception("批量启动补齐 episodes.csv 失败（已隔离）")
+        cache = AShareCache(cache_db)
+        try:
+            with _ashare_model_scope(model_snapshot):
+                return _run_backtest_batch_impl(
+                    cache,
+                    split,
+                    episodes,
+                    decider=decider,
+                    seed=seed,
+                    no_sync=no_sync,
+                    progress_cb=progress_cb,
+                    live_cb=live_cb,
+                    stop_event=stop_event,
+                )
+        finally:
+            try:
+                cache.close()
+            except Exception:                   # pragma: no cover - 已关闭/驱动异常
+                _LOG.exception("关闭 AShareCache 失败")
+    finally:
+        lock.release()
 
 
 def _run_backtest_batch_impl(
@@ -3739,13 +4570,15 @@ def _run_backtest_batch_impl(
     """批量运行 A 股回测局（Train 或 Test）。"""
     if split not in ("train", "test"):
         raise ValueError(f"split 必须是 train 或 test，收到 {split!r}")
+    # 产物目录在运行时解析：测试/patch 或显式环境覆盖必须生效。
+    episodes_dir = Path(EPISODES_DIR)
     rng = random.Random(seed)
 
     def _emit_batch_live(payload: dict) -> None:
         if live_cb is None:
             return
         try:
-            live_cb(payload)
+            live_cb(_clean_live_payload(payload))
         except Exception:
             pass
 
@@ -3802,6 +4635,7 @@ def _run_backtest_batch_impl(
     skipped = 0
     data_missing = 0
     errors = 0
+    last_error: str | None = None
     already_completed = 0
     attempts = 0
     stopped = False
@@ -3855,11 +4689,35 @@ def _run_backtest_batch_impl(
                         "elapsed_sec": 0.0,
                     })
                 continue
-            while f"ashare_{split}_{seq:04d}" in existing_ids:
+            # R2-P0-8：episode_id 必须跨进程原子占位，避免两个回测进程
+            # 同时分配到同一编号并互相覆盖产物。
+            ep_id = None
+            reserved = None
+            for _ in range(10000):
+                while f"ashare_{split}_{seq:04d}" in existing_ids:
+                    seq += 1
+                candidate = f"ashare_{split}_{seq:04d}"
+                slot = _reserve_episode_slot(episodes_dir, candidate)
+                if slot is not None:
+                    ep_id = candidate
+                    reserved = slot
+                    existing_ids.add(candidate)
+                    seq += 1
+                    break
                 seq += 1
-            ep_id = f"ashare_{split}_{seq:04d}"
-            existing_ids.add(ep_id)
-            seq += 1
+            if ep_id is None or reserved is None:
+                errors += 1
+                last_error = f"无法为 {split} 分配空闲 episode_id（产物目录被占用）"
+                if progress_cb:
+                    progress_cb({
+                        "done": len(results), "target": episodes,
+                        "attempted": attempts, "skipped": skipped,
+                        "data_missing": data_missing, "errors": errors,
+                        "as_of_date": as_of, "status": "error",
+                        "last_error": last_error,
+                        "elapsed_sec": 0.0,
+                    })
+                break
 
             t0 = time.time()
             status: dict = {}
@@ -3881,49 +4739,62 @@ def _run_backtest_batch_impl(
                     "cards_added_trading": cum_trading_cards,
                     "cards_added_selection": cum_selection_cards,
                     "errors": errors,
+                    "last_error": last_error,
                 })
                 _emit_batch_live(merged)
 
             try:
-                ep = run_ashare_episode(
-                    cache,
-                    as_of,
-                    split=split,
-                    episode_id=ep_id,
-                    selector=selector,
-                    decider_factory=decider_factory,
-                    rng=rng,
-                    sync_fn=sync_fn,
-                    decider_name=decider,
-                    model_name=model_name,
-                    save_cards_flag=None,
-                    status_out=status,
-                    live_cb=_ep_live if live_cb is not None else None,
-                    stop_event=stop_event,
-                )
-            except InterruptedError:
-                stopped = True
-                break
+                try:
+                    ep = run_ashare_episode(
+                        cache,
+                        as_of,
+                        split=split,
+                        episode_id=ep_id,
+                        selector=selector,
+                        decider_factory=decider_factory,
+                        rng=rng,
+                        sync_fn=sync_fn,
+                        decider_name=decider,
+                        model_name=model_name,
+                        save_cards_flag=None,
+                        status_out=status,
+                        live_cb=_ep_live if live_cb is not None else None,
+                        stop_event=stop_event,
+                    )
+                except InterruptedError:
+                    stopped = True
+                    break
 
-            # P1-2: 本局已消费该截面，立刻登记，防止同一批内 rng.choice 再次
-            # 抽中相同 as_of 而生成重复截面（固定 rng 时尤其明显）。
-            completed_keys.add((split, int(as_of), decider))
-            errors += int(status.get("errors", 0) or 0)
-            if ep is None:
-                ep_status = status.get("status") or "skip"
-                if ep_status == "data_missing":
-                    data_missing += 1
-                elif ep_status != "error":
-                    skipped += 1
-                if progress_cb:
-                    progress_cb({
-                        "done": len(results), "target": episodes, "attempted": attempts,
-                        "skipped": skipped, "data_missing": data_missing,
-                        "errors": errors,
-                        "as_of_date": as_of, "status": ep_status,
-                        "elapsed_sec": round(time.time() - t0, 2),
-                    })
-                continue
+                # P1-2: 已完成/已跳过/缺数据的截面立刻登记，防止同一批内
+                # rng.choice 再次抽中相同 as_of。C-P1-8：选股器失败（llm/parse/
+                # audit）不登记，允许后续重试或换截面补足局数。
+                ep_status = str(status.get("status") or ("skip" if ep is None else "completed"))
+                ep_errors = int(status.get("errors", 0) or 0)
+                errors += ep_errors
+                if status.get("last_error"):
+                    last_error = str(status.get("last_error"))
+                elif status.get("error"):
+                    last_error = str(status.get("error"))
+                if ep_status != "selector_error":
+                    completed_keys.add((split, int(as_of), decider))
+                if ep is None:
+                    if ep_status == "data_missing":
+                        data_missing += 1
+                    elif ep_status not in ("error", "selector_error"):
+                        skipped += 1
+                    if progress_cb:
+                        progress_cb({
+                            "done": len(results), "target": episodes, "attempted": attempts,
+                            "skipped": skipped, "data_missing": data_missing,
+                            "errors": errors,
+                            "last_error": last_error,
+                            "as_of_date": as_of, "status": ep_status,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                        })
+                    continue
+            finally:
+                _release_episode_slot(reserved)
+
             results.append(ep)
             ep_meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
             cum_calls += int(ep_meta.get("calls", 0) or 0)
@@ -3945,6 +4816,7 @@ def _run_backtest_batch_impl(
                 "skipped": skipped,
                 "data_missing": data_missing,
                 "errors": errors,
+                "last_error": last_error,
                 "calls": cum_calls,
                 "prompt_tokens": cum_prompt_tokens,
                 "completion_tokens": cum_comp_tokens,
@@ -3960,6 +4832,7 @@ def _run_backtest_batch_impl(
                     "skipped": skipped,
                     "data_missing": data_missing,
                     "errors": errors,
+                    "last_error": last_error,
                     "episode_id": ep_id,
                     "as_of_date": as_of,
                     "symbol": f"{ep_meta.get('alias') or ''} {ep_meta.get('name') or ep_meta.get('code') or ''}".strip(),
@@ -3989,6 +4862,7 @@ def _run_backtest_batch_impl(
         "skipped": skipped,
         "data_missing": data_missing,
         "errors": errors,
+        "last_error": last_error,
         "already_completed": already_completed,
         "stopped": stopped,
         "calls": cum_calls,

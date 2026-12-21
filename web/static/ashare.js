@@ -121,9 +121,10 @@
     playTimer: null,
     overview: null,
     cards: {
-      trading: { group: "", page: 1, source: "all", data: null },
-      selection: { group: "", page: 1, source: "all", data: null },
+      trading: { group: "", page: 1, source: "all", pendingKey: null },
+      selection: { group: "", page: 1, source: "all", pendingKey: null },
     },
+    cardCache: new Map(),
     cardSeq: { trading: 0, selection: 0 },
     archiveSeq: 0,
     compressLogSeq: 0,
@@ -141,12 +142,17 @@
     liveDismissed: false,
     lastLiveEpisodeId: "",
     lastLiveBarsCount: 0,
+    liveObservedBar: null,
     rawBarsAreNorm: false,
   };
 
   // P2-2：单调递增的异步序号，防止旧请求覆盖新的选择。
-  let loadEpSeq = 0;
   let loadListSeq = 0;
+  // P1-5：历史局详情与实时快照共用同一视图代次。任何一次新视图请求都会
+  // 作废旧请求；暂停跟随后发起的历史请求恢复跟随时也绝不会反向覆盖实时画面。
+  let viewSeq = 0;
+  // P1-5：实时轮询单飞标记，in-flight 期间绝不并发启动下一轮。
+  let jobPollInFlight = false;
 
   /* ---------------- Toast ---------------- */
   let toastTimer = null;
@@ -225,6 +231,11 @@
   function detectRawNorm(ep) {
     const meta = ep?.meta || {};
     const ch = epChart(ep);
+    // P1-7：新样本显式声明坐标口径，优先消费 price_unit；
+    // 仅旧的无 price_unit 样本才回退 anchor/100 启发式。
+    const unit = String(ch?.price_unit || meta?.chart?.price_unit || "").toLowerCase();
+    if (unit === "real") return false;
+    if (unit === "norm" || unit === "normalized" || unit === "100") return true;
     const anchor = Number(meta.anchor_close || 0);
     const bars = ch.bars_60m || [];
     if (!anchor || !bars.length) return false;
@@ -477,26 +488,41 @@
   }
 
   // P2-rezone-gate：审计页的 rezone trace 也必须遵守因果边界。
-  // 全路径/末步才放开全量；逐步因果模式下只展示 bar_index <= 当前 K 线的轨迹。
+  // 逐步因果模式下，缺少 step_index 的轨迹只在后续 K 线可见。
   // 旧轨迹若没有 bar_index，按 fail-closed 隐藏，绝不提前剧透未来重规划。
   function rezoneBarIndex(raw) {
     if (!raw || typeof raw !== "object") return null;
     const nested = raw.trace && typeof raw.trace === "object" ? raw.trace : null;
     for (const src of (nested ? [raw, nested] : [raw])) {
-      for (const key of ("bar_index", "barIndex", "cur_bar_index")) {
+      for (const key of ["bar_index", "barIndex", "cur_bar_index"]) {
         if (isNum(src[key])) return Number(src[key]);
       }
     }
     return null;
   }
 
-  function causalRezoneTraces(traces, curBarIdx) {
+  function rezoneStepIndex(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const nested = raw.trace && typeof raw.trace === "object" ? raw.trace : null;
+    for (const src of (nested ? [raw, nested] : [raw])) {
+      for (const key of ["step_index", "stepIndex"]) {
+        if (isNum(src[key])) return Number(src[key]);
+      }
+    }
+    return null;
+  }
+
+  function causalRezoneTraces(traces, curBarIdx, curStepIdx = state.stepIdx) {
     const rows = Array.isArray(traces) ? traces : [];
     if (revealPostHoc()) return rows;
     const limit = isNum(curBarIdx) ? Number(curBarIdx) : -1;
+    const stepLimit = isNum(curStepIdx) ? Number(curStepIdx) : -1;
     return rows.filter(raw => {
+      // P0-3：同棒较早步骤也看不到后续轨迹——step_index 与 bar_index 双门控。
+      const si = rezoneStepIndex(raw);
+      if (si !== null && (stepLimit < 0 || si > stepLimit)) return false;
       const bi = rezoneBarIndex(raw);
-      return bi !== null && bi <= limit;
+      return bi !== null && (si === null ? bi < limit : bi <= limit);
     });
   }
 
@@ -519,15 +545,39 @@
         if (Number(c) >= 0 && Number(c) < bars.length) return Number(c);
       }
     }
+    // 旧版 skip 事件没有 bar_index，只记录了 from_bar（跳过后的第一根）：
+    // 触发棒应为 from_bar - 1，绝不能把行情游标提前到未来棒。必须在 t 之前
+    // 判断——引擎的 skip.t 指向的就是 from_bar，会偏移一根。
+    if (String(step.event || "") === "skip" && isNum(step.from_bar)) {
+      return Math.max(0, Math.min(bars.length - 1, Number(step.from_bar) - 1));
+    }
     if (isNum(step.t)) {
       const hit = bars.findIndex(b => Number(b.t) === Number(step.t));
       if (hit >= 0) return hit;
+    }
+    if (isNum(step.from_bar)) {
+      return Math.max(0, Math.min(bars.length - 1, Number(step.from_bar) - 1));
     }
     const startIdx = Number(ch.start_index ?? state.episode?.start_index ?? 0);
     if (isNum(step.step)) {
       return Math.max(0, Math.min(bars.length - 1, startIdx + Number(step.step)));
     }
     return Math.max(0, Math.min(bars.length - 1, startIdx + state.stepIdx));
+  }
+
+  // 实时跟随时优先使用引擎 meta.observed_bar_index 推进行情游标；
+  // 否则仍按当前决策步的 bar_index 播放，避免“无新决策就卡住”。
+  function currentCursorBarIndex(step) {
+    const base = stepBarIndex(step);
+    const bars = getBars60m();
+    if (!bars.length) return base;
+    const running = Boolean(state.liveFollow && state.liveJob?.running);
+    const obsRaw = state.liveObservedBar ?? state.episode?.meta?.observed_bar_index;
+    if (running && isNum(obsRaw)) {
+      const obs = Math.max(0, Math.min(bars.length - 1, Number(obsRaw)));
+      return Math.max(base, obs);
+    }
+    return base;
   }
 
   function barTimeAt(bars, idx) {
@@ -572,20 +622,34 @@
 
   function stepZoneState(upToIdx) {
     const ep = state.episode;
+    const steps = getSteps();
+    const lastIdx = Math.min(Math.max(-1, Number(upToIdx)), steps.length - 1);
+    const visibleSteps = lastIdx >= 0 ? steps.slice(0, lastIdx + 1) : [];
+    const isZoneStep = s => {
+      if (!s || typeof s !== "object") return false;
+      if (s.event === "init_zone" || s.event === "rezone") return true;
+      const z = stepExtra(s).zone;
+      return Boolean(z && typeof z === "object" && Object.keys(z).length);
+    };
+    const hasZoneAnchor = visibleSteps.some(isZoneStep);
+    const hasSkipOnlyPrefix = visibleSteps.some(s => s?.event === "skip") && !hasZoneAnchor;
+    // R2-P0-6：开局 skip 期间顶层 ep.upper/lower 是“补定区后的未来区间”，
+    // 在真正 init_zone/rezone 之前绝不提前展示。
+    const allowEpFallback = !hasZoneAnchor && !hasSkipOnlyPrefix;
     // P1-7: 区间价格只接受严格 > 0 的数值；0/负数/空串都视为“未提供”。
-    let upper = positivePrice(ep?.upper);
-    let lower = positivePrice(ep?.lower);
-    let atr = isNum(ep?.atr) ? Number(ep.atr) : null;
-    let cycle = ep?.cycle || "";
+    let upper = allowEpFallback ? positivePrice(ep?.upper) : null;
+    let lower = allowEpFallback ? positivePrice(ep?.lower) : null;
+    let atr = allowEpFallback && isNum(ep?.atr) ? Number(ep.atr) : null;
+    let cycle = allowEpFallback ? (ep?.cycle || "") : "";
     let upperBand = null;
     let lowerBand = null;
-    const steps = getSteps();
-    for (let k = 0; k <= Math.min(upToIdx, steps.length - 1); k++) {
+    for (let k = 0; k <= lastIdx; k++) {
       const s = steps[k];
       if (!s) continue;
       // 引擎真实结构优先：steps[].extra.zone（含真实带宽） > decision > 步骤顶层。
       const zRaw = stepExtra(s).zone;
       const z = (zRaw && typeof zRaw === "object" && Object.keys(zRaw).length ? zRaw : s.zone);
+      const zoneStep = s.event === "init_zone" || s.event === "rezone";
       let zoneUpper = null;
       let zoneLower = null;
       if (z && typeof z === "object") {
@@ -596,8 +660,14 @@
         const ub = bandPair(z.upper_band);
         const lb = bandPair(z.lower_band);
         if (ub) upperBand = ub;
+        else if (zoneStep) upperBand = null;   // rezone 无带宽时清空旧带宽
         if (lb) lowerBand = lb;
+        else if (zoneStep) lowerBand = null;
         if (z.cycle) cycle = z.cycle;
+      } else if (zoneStep) {
+        // 换区事件必须整组替换：没有带宽就清空，绝不能沿用上一区间。
+        upperBand = null;
+        lowerBand = null;
       }
       const d = s.decision && typeof s.decision === "object" ? s.decision : null;
       const decUpper = positivePrice(d?.upper);
@@ -801,7 +871,7 @@
     const bars60 = getBars60m();
     const bars1d = getBars1d();
     const curStep = getCurrentStep();
-    const curBarIdx = stepBarIndex(curStep);
+    const curBarIdx = currentCursorBarIndex(curStep);
     const curBar = bars60[curBarIdx] || bars60[bars60.length - 1];
     const curCloseT = isNum(curBar?.close_t ?? curBar?.t) ? Number(curBar.close_t ?? curBar.t) : null;
     // P2-1：逐步因果模式下先截断，再交给 Lightweight Charts。
@@ -1038,7 +1108,7 @@
     if (!bars60.length) return;
     const p = palette();
     const curStep = getCurrentStep();
-    const curBarIdx = stepBarIndex(curStep);
+    const curBarIdx = currentCursorBarIndex(curStep);
     const zone = stepZoneState(state.stepIdx);
     const atr = zone.atr || Math.abs((zone.upper || 0) - (zone.lower || 0)) * 0.1 || 0;
     const halfBand = atr * 0.35;
@@ -1137,7 +1207,7 @@
 
     $("pbStepBadge").textContent = steps.length ? `${state.stepIdx + 1} / ${steps.length}` : "0 / 0";
     const s = getCurrentStep();
-    const bi = stepBarIndex(s);
+    const bi = currentCursorBarIndex(s);
     const bar = bars[bi];
     $("pbRelLabel").textContent = s?.rel_label || bar?.rel_label || "—";
     const realDate = fmtDate(s?.trade_date || bar?.trade_date);
@@ -1321,7 +1391,7 @@
     const zone = stepZoneState(state.stepIdx);
     const act = stepAction(s);
     const bars = getBars60m();
-    const bi = stepBarIndex(s);
+    const bi = currentCursorBarIndex(s);
     const bar = bars[bi] || {};
 
     const tPlusOneLocked = stepT1Locked(s, bar);
@@ -1538,7 +1608,7 @@
     }
     const s = getCurrentStep() || {};
     const bars = getBars60m();
-    const bi = stepBarIndex(s);
+    const bi = currentCursorBarIndex(s);
     const bar = bars[bi] || {};
     const fullPath = isFullPathMode();
     // P1-14：逐步因果模式下，未到末步不得展示整局结局、R 拆分与 Triple-Barrier 事后标签。
@@ -1575,6 +1645,16 @@
       : `<span class="badge">空仓 · 0%</span>`;
     const lockBadgeHtml = snap.hasPos
       ? `<span class="badge ${t1Locked ? "warn" : "ok"}">${t1Locked ? "T+1锁仓" : "T+1已解锁"}</span>`
+      : "";
+    const terminalStatus = String(ep.terminal_status || ep.meta?.terminal_status || "");
+    const terminalBadgeHtml = showPostHoc && terminalStatus
+      ? (terminalStatus === "open_unsellable"
+        ? `<span class="badge warn">终态 · 持仓不可卖</span>`
+        : terminalStatus === "unfilled"
+        ? `<span class="badge">终态 · 未成交</span>`
+        : terminalStatus === "exited"
+        ? `<span class="badge info">终态 · 已出场</span>`
+        : "")
       : "";
 
     // 仓位比例可视化条（0% / 50%+50% / 100%）
@@ -1693,7 +1773,7 @@
       <div class="card">
         <div class="card-title">
           <span>当前价格与持仓状态</span>
-          <div style="display:flex;gap:5px;align-items:center;">${statusBadgeHtml}${lockBadgeHtml}</div>
+          <div style="display:flex;gap:5px;align-items:center;">${statusBadgeHtml}${terminalBadgeHtml}${lockBadgeHtml}</div>
         </div>
         <div class="pos-size-wrap">
           <div class="pos-size-head">
@@ -1842,34 +1922,62 @@
   }
 
   /* ---------------- Tab 5: 经验与审计 ---------------- */
+  // P1-5：缓存键必须完整包含 kind|group|source|split|page，任一维度变化都
+  // 不得命中旧缓存（尤其是切换训练/测试后绝不能展示旧 split 的卡）。
+  function cardsCacheKey(kind, group, page, source, split) {
+    return [
+      kind || "", group || "", source || "all", split || "all", Number(page) || 1,
+    ].join("|");
+  }
+
+  function invalidateCardsCache() {
+    state.cardCache.clear();
+    for (const kind of Object.keys(state.cards)) {
+      state.cardSeq[kind] += 1;
+      state.cards[kind].pendingKey = null;
+    }
+  }
+
   async function loadCards(kind, group = "", page = 1, source = null) {
     const bucket = state.cards[kind];
     if (!bucket) return;
     if (source !== null) bucket.source = source;
     bucket.group = group;
     bucket.page = page;
-    const seq = (state.cardSeq[kind] = Number(state.cardSeq[kind] || 0) + 1);
+    const splitAtRequest = state.split;
+    const cacheKey = cardsCacheKey(kind, group, page, bucket.source, splitAtRequest);
+    const seq = ++state.cardSeq[kind];
+    bucket.pendingKey = null;
+    const cached = state.cardCache.get(cacheKey);
+    const renderIfActive = () => {
+      if (state.activeTab === "audit" && state.auditSubTab === kind) renderAuditTab();
+    };
+    if (cached && !cached.error) {
+      renderIfActive();
+      return;
+    }
+
+    bucket.pendingKey = cacheKey;
     const qs = new URLSearchParams({
       kind,
       page: String(page),
       source: bucket.source || "all",
-      split: state.split || "all",
+      split: splitAtRequest || "all",
     });
     if (group) qs.set("group", group);
+    let data;
     try {
       const res = await fetch(`/api/ashare/cards?${qs.toString()}`, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (seq !== state.cardSeq[kind]) return;
-      bucket.data = data;
+      data = await res.json();
     } catch (e) {
-      if (seq !== state.cardSeq[kind]) return;
-      bucket.data = { error: String(e), groups: [], cards: [], page: 1, pages: 1, total: 0 };
+      data = { error: String(e), groups: [], cards: [], page: 1, pages: 1, total: 0 };
     }
     if (seq !== state.cardSeq[kind]) return;
-    if (state.activeTab === "audit" && state.auditSubTab === kind) {
-      renderAuditTab();
-    }
+    bucket.pendingKey = null;
+    if (state.split !== splitAtRequest) return;
+    state.cardCache.set(cacheKey, data);
+    renderIfActive();
   }
 
   async function loadArchive(kind = state.archiveKind) {
@@ -1929,12 +2037,13 @@
 
     if (sub === "trading" || sub === "selection") {
       const bucket = state.cards[sub];
-      if (!bucket.data) {
+      const key = cardsCacheKey(sub, bucket.group, bucket.page, bucket.source, state.split);
+      const d = state.cardCache.get(key);
+      if (!d || bucket.pendingKey === key) {
         box.innerHTML = `<div class="hint-empty">加载中...</div>`;
-        loadCards(sub, bucket.group, bucket.page);
+        if (bucket.pendingKey !== key) loadCards(sub, bucket.group, bucket.page);
         return;
       }
-      const d = bucket.data;
       if (d.error) {
         box.innerHTML = `<div class="hint-empty">加载失败：${esc(d.error)}</div>`;
         return;
@@ -1963,16 +2072,20 @@
       `;
       const ov = state.overview || {};
       const byDecider = ov.by_decider && typeof ov.by_decider === "object" ? ov.by_decider : {};
-      const deciderRows = Object.entries(byDecider).map(([name, row]) => {
-        const wr = isNum(row?.win_rate) ? `${(Number(row.win_rate) * 100).toFixed(1)}%` : "—";
-        const nr = isNum(row?.avg_net_R) ? `${fxs(row.avg_net_R, 3)}R` : "—";
+      const bySplitDecider = ov.by_split_decider && typeof ov.by_split_decider === "object"
+        ? ov.by_split_decider : {};
+      const deciderSource = Object.keys(bySplitDecider).length ? bySplitDecider : byDecider;
+      const revealResults = Boolean(state.showResults);
+      const deciderRows = Object.entries(deciderSource).map(([name, row]) => {
+        const wr = revealResults && isNum(row?.win_rate) ? `${(Number(row.win_rate) * 100).toFixed(1)}%` : "—";
+        const nr = revealResults && isNum(row?.avg_net_R) ? `${fxs(row.avg_net_R, 3)}R` : "—";
         return `<span class="badge">${esc(name)} · ${Number(row?.episodes || 0)}局 · 胜率 ${wr} · 均净R ${nr}</span>`;
       }).join("");
       const envRows = Array.isArray(ov.ashare_environment_stats) ? ov.ashare_environment_stats.slice(0, 6) : [];
       const envHtml = envRows.map(row => `
         <div class="env-row mono">
-          <span>${esc(row.decider || "—")}/${esc(row.split || "—")}/${esc(row.cycle || "—")}/${esc(row.action || "—")}</span>
-          <span>${Number(row.count || 0)}局 · 胜率 ${isNum(row.win_rate) ? (Number(row.win_rate) * 100).toFixed(1) + "%" : "—"} · 均净R ${isNum(row.mean_net_R) ? fxs(row.mean_net_R, 3) : "—"}</span>
+          <span>${esc(row.decider || "—")}/${esc(row.split || "—")}/${esc(row.measure || "—")} · ${esc(row.cycle || "—")}/${esc(row.action || "—")}</span>
+          <span>${esc(row.market_regime || "—")} · 板块${esc(row.sector_rank_bucket || "—")} · ${Number(row.count || 0)}局 · 胜率 ${revealResults && isNum(row.win_rate) ? (Number(row.win_rate) * 100).toFixed(1) + "%" : "—"} · 均净R ${revealResults && isNum(row.mean_net_R) ? fxs(row.mean_net_R, 3) : "—"}</span>
         </div>
       `).join("");
       const overviewCard = `
@@ -2235,7 +2348,7 @@
       ? stepBarIndex(steps[curIdx])
       : Number(epChart(ep).start_index || 0);
     // 逐步因果模式下只显示当前 K 线之前发生的重规划，避免审计页剧透未来。
-    const rezoneTraces = causalRezoneTraces(allRezoneTraces, auditCurBarIdx);
+    const rezoneTraces = causalRezoneTraces(allRezoneTraces, auditCurBarIdx, curIdx);
     const rezoneHidden = Math.max(0, allRezoneTraces.length - rezoneTraces.length);
     const rezoneHtml = `
       <div class="card">
@@ -2353,17 +2466,21 @@
   async function loadEpisodes(selectId = "", options = {}) {
     const { preserveCurrent = false } = options;
     const seq = ++loadListSeq;
+    const viewAtRequest = viewSeq;
+    const followAtRequest = Boolean(state.liveJob?.running && state.liveFollow);
     try {
       const res = await fetch(`/api/ashare/episodes?split=${encodeURIComponent(state.split)}`, { cache: "no-store" });
       if (!res.ok) return;
       const d = await res.json();
       // P2-2：慢请求晚到不得覆盖更快的新选择。
       if (seq !== loadListSeq) return;
+      const keepView = preserveCurrent || followAtRequest || viewAtRequest !== viewSeq
+        || (state.liveJob?.running && state.liveFollow);
       state.episodes = d.episodes || [];
       const sel = $("episodeSelect");
       if (!state.episodes.length) {
         sel.innerHTML = `<option value="">暂无回放局 (${esc(state.split)})</option>`;
-        if (!preserveCurrent) {
+        if (!keepView) {
           state.episode = null;
           renderAll();
         }
@@ -2376,7 +2493,7 @@
         return `<option value="${esc(r.episode_id)}">${label}</option>`;
       }).join("");
 
-      if (preserveCurrent) {
+      if (keepView) {
         if (state.episode && state.episodes.some(r => r.episode_id === state.episode.episode_id)) {
           sel.value = state.episode.episode_id;
         }
@@ -2397,7 +2514,8 @@
 
   async function loadEpisodeDetail(episodeId) {
     if (!episodeId) return;
-    const seq = ++loadEpSeq;
+    // P1-5：与实时快照共用视图代次；本次历史请求会作废所有在途实时请求。
+    const seq = ++viewSeq;
     stopPlay();
     // 防剧透硬约束：每次切局都回到逐步因果，绝不让 full 从 localStorage 恢复。
     state.chartMode = "causal";
@@ -2408,20 +2526,20 @@
     syncReviewModeUI();
     try {
       const res = await fetch(`/api/ashare/episodes/${encodeURIComponent(episodeId)}`, { cache: "no-store" });
-      if (seq !== loadEpSeq) return;
+      if (seq !== viewSeq) return;
       if (!res.ok) {
         showToast(`无法加载回放局 ${episodeId} (HTTP ${res.status})`);
         return;
       }
       const data = await res.json();
-      if (seq !== loadEpSeq) return;
+      if (seq !== viewSeq) return;
       state.episode = data;
       state.rawBarsAreNorm = detectRawNorm(data);
       state.stepIdx = 0;
       renderAll();
       mainChart.timeScale().fitContent();
     } catch (e) {
-      if (seq === loadEpSeq) showToast(`读取回放局失败: ${e}`);
+      if (seq === viewSeq) showToast(`读取回放局失败: ${e}`);
     }
   }
 
@@ -2454,6 +2572,16 @@
     const m = Math.floor(sec / 60);
     const s = sec % 60;
     return `${pad2(m)}:${pad2(s)}`;
+  }
+
+  // 关闭「显示结果」时，遮罩任务日志及实时思考中的结局和收益。
+  function maskResultText(text) {
+    return String(text || "")
+      .replace(/结局\s*[=:：][^\r\n·—]*?(?=\s+净R|[·—]|\r?$)/gm, "结局=***")
+      .replace(/本局推演结束（[^）\r\n]*）/g, "本局推演结束")
+      .replace(/净R\s*[=:：]?\s*[-+]?\d+(?:\.\d+)?R?/g, "净R=***")
+      .replace(/[-+]?\d+(?:\.\d+)?R\b/g, "***R")
+      .replace(/胜率\s*[\d.]+%/g, "胜率 ***");
   }
 
   function syncFollowButton() {
@@ -2499,8 +2627,24 @@
 
     const posEl = $("livePositionBadge");
     if (posEl) {
-      const pStatus = String(job.position_status || "flat");
-      const pSummary = String(job.position_summary || (pStatus === "flat" ? "空仓" : pStatus));
+      let pStatus = String(job.position_status || "flat");
+      let pSummary = String(job.position_summary || (pStatus === "flat" ? "空仓" : pStatus));
+      // 终局持仓徽章消费 terminal_status，区分已出场/未成交/持仓不可卖。
+      const term = String(job.terminal_status || "");
+      if (term) {
+        if (term === "exited") {
+          pStatus = "closed";
+          pSummary = "已平仓 · 0%";
+        } else if (term === "unfilled") {
+          pStatus = "flat";
+          pSummary = "未成交结束 · 0%";
+        } else if (term === "open_unsellable") {
+          pStatus = "unsellable";
+          pSummary = "持仓不可卖 · T+1/跌停";
+        }
+      }
+      // P1-5：关闭「显示结果」时，实时持仓摘要里的结算 R 同样必须遮罩。
+      if (!state.showResults) pSummary = maskResultText(pSummary);
       posEl.className = `live-pos-badge ${pStatus} mono`;
       posEl.textContent = pSummary;
       posEl.title = pSummary;
@@ -2550,7 +2694,8 @@
       : [job.stage_label || "", actLbl && !String(job.stage_label || "").includes(actLbl) ? `动作: ${actLbl}` : "", job.last_reason || ""]
         .filter(Boolean)
         .join(" — ");
-    $("liveThoughtText").textContent = thought || "等待 AI 响应...";
+    const thoughtText = thought || "等待 AI 响应...";
+    $("liveThoughtText").textContent = state.showResults ? thoughtText : maskResultText(thoughtText);
 
     $("liveFollowBtn").hidden = !running;
     $("liveStopBtn").hidden = !running;
@@ -2592,8 +2737,10 @@
           if (!it.episode_id) {
             return `<span class="job-recent-chip skip">${fmtDate(it.as_of_date)} ${esc(it.outcome || "跳过")}</span>`;
           }
-          const cls = isNum(it.net_R) ? (Number(it.net_R) >= 0 ? "pos" : "neg") : "";
-          const rTxt = isNum(it.net_R) ? ` ${fxs(it.net_R, 2)}R` : "";
+          // P1-5：关闭「显示结果」时连盈亏颜色类一并遮罩，避免颜色剧透。
+          const cls = state.showResults && isNum(it.net_R)
+            ? (Number(it.net_R) >= 0 ? "pos" : "neg") : "";
+          const rTxt = state.showResults && isNum(it.net_R) ? ` ${fxs(it.net_R, 2)}R` : "";
           return `<button type="button" class="job-recent-chip ${cls}" data-ep="${esc(it.episode_id)}">${esc(it.episode_id)} ${esc(it.symbol || "")}${rTxt}</button>`;
         }).join("");
         recentBox.querySelectorAll("button[data-ep]").forEach(btn => {
@@ -2607,7 +2754,8 @@
       }
     }
 
-    $("jobLogs").textContent = (job.logs && job.logs.length) ? job.logs.join("\n") : "等待任务日志...";
+    const logsText = (job.logs && job.logs.length) ? job.logs.join("\n") : "等待任务日志...";
+    $("jobLogs").textContent = state.showResults ? logsText : maskResultText(logsText);
     $("jobLogs").scrollTop = $("jobLogs").scrollHeight;
     const errBox = $("jobErrorBox");
     if (job.error) {
@@ -2640,10 +2788,24 @@
 
   async function fetchLiveEpisode(force = false) {
     if (!state.liveFollow) return;
+    // P1-5：与历史详情加载共用视图代次，旧实时响应绝不能覆盖新历史画面，
+    // 暂停后发起的历史请求也不能在恢复跟随后反向覆盖实时画面。
+    const reqId = ++viewSeq;
+    const jobIdAtRequest = String(state.liveJob?.job_id || "");
     try {
       const res = await fetch("/api/ashare/run/live", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        // R2-P0-5：非 200 保留上次有效快照，并显式提示错误，绝不静默丢弃。
+        if (reqId === viewSeq && state.liveFollow) {
+          showToast(`实时回放快照读取失败 (HTTP ${res.status})，保留上次有效画面`);
+        }
+        return;
+      }
       const d = await res.json();
+      // 暂停跟随/切换任务后，旧响应绝不能把历史画面抢回实时。
+      if (reqId !== viewSeq || !state.liveFollow) return;
+      const respJobId = String(d.job_id || "");
+      if (jobIdAtRequest && respJobId && respJobId !== jobIdAtRequest) return;
       if (!force && Number(d.live_version || 0) <= state.liveVersion) return;
       state.liveVersion = Number(d.live_version || 0);
       if (!d.episode || typeof d.episode !== "object") return;
@@ -2658,6 +2820,8 @@
       }
       state.lastLiveEpisodeId = newEpId;
       state.lastLiveBarsCount = newBarsCount;
+      const obsRaw = Number(ep?.meta?.observed_bar_index);
+      state.liveObservedBar = Number.isFinite(obsRaw) && obsRaw >= 0 ? obsRaw : null;
 
       state.episode = ep;
       state.rawBarsAreNorm = detectRawNorm(ep);
@@ -2667,10 +2831,18 @@
       if (shouldFit && newBarsCount > 0) {
         try { mainChart.timeScale().fitContent(); } catch (_) {}
       }
-    } catch (_) {}
+    } catch (e) {
+      if (reqId === viewSeq && state.liveFollow) {
+        showToast(`实时回放快照异常：${e}，保留上次有效画面`);
+      }
+    }
   }
 
   function startJobPolling() {
+    // P1-5：单飞轮询——上一轮未完成时绝不启动新一轮，避免 >800ms 的
+    // status/live 快照被连续并发请求互相作废。
+    if (state.jobTimer !== null && state.jobTimer !== undefined) return;
+    clearTimeout(state.jobTimer);
     clearInterval(state.jobTimer);
     clearInterval(state.liveElapsedTimer);
     state.liveElapsedTimer = setInterval(() => {
@@ -2678,6 +2850,8 @@
     }, 1000);
 
     const pollOnce = async () => {
+      if (jobPollInFlight) return;
+      jobPollInFlight = true;
       try {
         const res = await fetch("/api/ashare/run/status", { cache: "no-store" });
         if (!res.ok) return;
@@ -2687,11 +2861,15 @@
         const jobDone = Number(job.done || 0);
         if (jobDone > state.lastJobDone) {
           state.lastJobDone = jobDone;
-          state.cards.trading.data = null;
-          state.cards.selection.data = null;
+          invalidateCardsCache();
+          // 新任务产出后，归档卡与压缩日志的旧缓存必须同步失效。
+          state.archiveData = null;
+          state.compressLogData = null;
+          state.archiveSeq = Number(state.archiveSeq || 0) + 1;
+          state.compressLogSeq = Number(state.compressLogSeq || 0) + 1;
           loadOverview();
           loadEpisodes("", { preserveCurrent: true });
-          if (state.activeTab === "audit" && (state.auditSubTab === "trading" || state.auditSubTab === "selection")) {
+          if (state.activeTab === "audit") {
             renderAuditTab();
           }
         }
@@ -2701,29 +2879,72 @@
         }
 
         if (!job.running) {
+          viewSeq += 1;   // 终态后禁止任何在途 live 响应覆盖最终选择
+          clearTimeout(state.jobTimer);
           clearInterval(state.jobTimer);
           clearInterval(state.liveElapsedTimer);
           state.jobTimer = null;
           state.liveElapsedTimer = null;
-          state.cards.trading.data = null;
-          state.cards.selection.data = null;
+          invalidateCardsCache();
+          state.archiveData = null;
+          state.compressLogData = null;
+          state.archiveSeq = Number(state.archiveSeq || 0) + 1;
+          state.compressLogSeq = Number(state.compressLogSeq || 0) + 1;
+          // 终态按任务自身的 split 刷新列表，避免测试集任务跑完仍停在训练视图。
+          const jobSplit = String(job.split || "").toLowerCase();
+          if (jobSplit === "train" || jobSplit === "test") {
+            state.split = jobSplit;
+            document.querySelectorAll("#splitGroup .seg-btn").forEach(b => {
+              b.classList.toggle("active", b.dataset.split === jobSplit);
+            });
+          }
+          const completedCount = Number(
+            job.completed != null ? job.completed : (job.done || 0)
+          );
+          const tempLiveId = String(job.current_episode_id || state.lastLiveEpisodeId || "");
+          const viewingTempSnapshot = Boolean(
+            state.episode && (
+              state.episode.meta?.live === true
+              || (tempLiveId && String(state.episode.episode_id || "") === tempLiveId)
+            )
+          );
+          if (completedCount === 0 && (!state.episode || viewingTempSnapshot)) {
+            // 零完成：清掉实时临时快照，避免把半局/失败局伪装成完整回放。
+            state.episode = null;
+            state.lastLiveEpisodeId = "";
+            state.lastLiveBarsCount = 0;
+            state.liveObservedBar = null;
+            state.stepIdx = 0;
+            renderAll();
+          }
           await loadOverview();
+          if (state.activeTab === "audit") renderAuditTab();
           if (job.error) {
             showToast(`训练任务失败：${job.error}`, 4000);
+          } else if (Number(job.errors || 0) > 0 && completedCount === 0) {
+            showToast(`训练失败：${job.last_error || `错误 ${job.errors} 次且 0 局完成`}`, 5000);
           } else {
-            showToast(job.stopped ? `训练已停止：已完成 ${job.done} 局` : `训练完成：共 ${job.done} 局`);
-            if (state.liveFollow || !state.episode) {
+            showToast(job.stopped ? `训练已停止：已完成 ${completedCount} 局` : `训练完成：共 ${completedCount} 局`);
+            if (completedCount > 0 && (state.liveFollow || !state.episode)) {
               await loadEpisodes(job.latest_episode || "");
             } else {
               await loadEpisodes("", { preserveCurrent: true });
             }
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        // 网络抖动保留上次有效画面，本轮结束后照常安排下一轮。
+      } finally {
+        jobPollInFlight = false;
+        // 只有任务仍在轮询（jobTimer !== null）才用 setTimeout 安排下一轮；
+        // 终态分支已置 null，绝不再自动复活轮询。
+        if (state.jobTimer !== null && state.jobTimer !== undefined) {
+          state.jobTimer = setTimeout(pollOnce, 800);
+        }
+      }
     };
 
-    pollOnce();
-    state.jobTimer = setInterval(pollOnce, 800);
+    state.jobTimer = setTimeout(pollOnce, 0);
   }
 
   async function stopRunJob() {
@@ -2770,6 +2991,8 @@
       state.liveDismissed = false;
       state.lastLiveEpisodeId = "";
       state.lastLiveBarsCount = 0;
+      state.liveObservedBar = null;
+      viewSeq += 1;
       $("runDialog").close();
       showToast(`已启动训练 ${data.job_id}，正在主界面实时追踪 AI 进度`);
       startJobPolling();
@@ -2848,6 +3071,7 @@
         btn.classList.add("active");
         state.split = btn.dataset.split;
         loadEpisodes();
+        if (state.activeTab === "audit") renderAuditTab();
       });
     });
 
@@ -2869,6 +3093,8 @@
       syncResultsToggleUI();
       loadOverview();
       loadEpisodes("", { preserveCurrent: true });
+      if (state.liveJob) updateJobUI(state.liveJob);
+      if (state.activeTab === "audit") renderAuditTab();
       showToast(state.showResults
         ? "已显式显示局列表净R与 KPI 结果（详情仍默认逐步因果）"
         : "已遮罩局列表净R与 KPI 结果，避免剧透");
@@ -2978,6 +3204,8 @@
     });
     $("liveFollowBtn")?.addEventListener("click", async () => {
       state.liveFollow = !state.liveFollow;
+      // 暂停/恢复都作废旧的在途实时请求，避免旧响应抢回画面。
+      viewSeq += 1;
       syncFollowButton();
       if (state.liveFollow) {
         showToast("已恢复实时追踪当前 AI 训练局");

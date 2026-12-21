@@ -23,18 +23,18 @@ _PRICE_COLS_DAILY = ("open", "high", "low", "close", "pre_close", "high_limited"
 def _wilder_atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     if df.empty:
         return pd.Series(dtype=float)
-    # 非正/NaN 价格行不得参与 TR：否则一次坏数据会污染整段 ATR。
-    work = df[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce").astype(float)
-    h, l, c = work["high"], work["low"], work["close"]
-    valid = (h > 0.0) & (l > 0.0) & (c > 0.0)
-    valid &= np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
-    h = h.where(valid)
-    l = l.where(valid)
-    c = c.where(valid)
+    # 在有效价格序列上取前收，跨过停牌占位及其他无效行。
+    cols = ["high", "low", "close"]
+    if "open" in df.columns:
+        cols.append("open")
+    work = df[cols].apply(pd.to_numeric, errors="coerce").astype(float)
+    valid = ((work > 0.0) & np.isfinite(work)).all(axis=1)
+    h, l, c = (work.loc[valid, col] for col in ("high", "low", "close"))
     prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    tr = tr.where(valid)
-    return tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+    atr = pd.Series(index=df.index, dtype=float)
+    atr.loc[valid] = tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean().to_numpy()
+    return atr.ffill()
 
 
 def _ema(close: pd.Series, n: int = 20) -> pd.Series:
@@ -244,10 +244,10 @@ class AShareCache:
                 _positive_float_or_none(r.get("pre_close")),
                 _positive_float_or_none(r.get("high_limited")),
                 _positive_float_or_none(r.get("low_limited")),
-                # 未提供 is_st（None/NaN）时写 NULL，配合 ON CONFLICT COALESCE
-                # 保留历史 is_st=1，绝不用默认 0 擦除真实 ST 标记。
+                # 未提供 is_st / is_suspended（None/NaN）时写 NULL，配合 ON CONFLICT
+                # COALESCE 保留历史真实标记，绝不用默认 0 擦除。
                 _opt_int(r.get("is_st"), None),
-                _opt_int(r.get("is_suspended"), 0),
+                _opt_int(r.get("is_suspended"), None),
             )
             for r in records
             if _opt_str(r.get("code")) and _opt_int(r.get("trade_date"), 0)
@@ -273,7 +273,7 @@ class AShareCache:
                     high_limited = COALESCE(excluded.high_limited, daily_bars.high_limited),
                     low_limited = COALESCE(excluded.low_limited, daily_bars.low_limited),
                     is_st = COALESCE(excluded.is_st, daily_bars.is_st),
-                    is_suspended = excluded.is_suspended
+                    is_suspended = COALESCE(excluded.is_suspended, daily_bars.is_suspended)
                 """,
                 rows,
             )
@@ -763,10 +763,12 @@ class AShareCache:
     ) -> bool:
         """Return True iff every active day in [begin_date, end_date] has exactly 4 slots.
 
-        ``trading_dates`` lets callers pass the intended trading calendar explicitly;
-        only dates inside [begin_date, end_date] are checked. Each day must contain
-        exactly the four canonical slots (09:30/10:30/13:00/14:00) with no duplicate
-        or extra slot rows, otherwise the data is not trustworthy.
+        Expected trading days come from the explicit ``trading_dates`` or, by
+        default, from the ``calendar`` table (never from the possibly-incomplete
+        ``daily_bars`` table).  Days confirmed as suspended (``is_suspended=1``)
+        are excluded.  Every remaining day must have a daily status row AND
+        exactly the four canonical 60m slots (09:30/10:30/13:00/14:00) with no
+        duplicate or extra slot rows; otherwise the data is not trustworthy.
         """
         b = int(begin_date)
         e = int(end_date)
@@ -781,14 +783,33 @@ class AShareCache:
                 """,
                 (code, b, e),
             ).fetchall()
-            daily_active_rows = self._conn.execute(
+            daily_status_rows = self._conn.execute(
                 """
-                SELECT trade_date, COALESCE(is_suspended, 0) FROM daily_bars
+                SELECT trade_date, is_suspended FROM daily_bars
                 WHERE code = ? AND trade_date >= ? AND trade_date <= ?
                 ORDER BY trade_date ASC
                 """,
                 (code, b, e),
             ).fetchall()
+            if trading_dates is None:
+                # ``calendar`` is the authoritative trading-day denominator; a
+                # stock's own daily_bars may legitimately miss days (suspensions).
+                expected_source = self.get_trading_dates(b, e)
+            else:
+                expected_source = sorted({
+                    int(d) for d in trading_dates if b <= int(d) <= e
+                })
+
+        # CSV/logs may legitimately carry NULL suspension flags; only an explicit
+        # 1 is a confirmed suspension.  A missing row is NOT a suspension.
+        daily_status: dict[int, int | None] = {}
+        for r in daily_status_rows:
+            try:
+                day = int(r[0])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            raw_susp = r[1]
+            daily_status[day] = None if raw_susp is None else int(raw_susp)
 
         slots_by_date: dict[int, list[str]] = {}
         for r in slot_rows:
@@ -800,22 +821,21 @@ class AShareCache:
             vals = slots_by_date.get(day, [])
             return len(vals) == 4 and set(vals) == canonical
 
-        if trading_dates is not None:
-            expected = sorted({int(d) for d in trading_dates if b <= int(d) <= e})
-            if not expected:
-                return False
-            return all(_exact_day(d) for d in expected)
-        if daily_active_rows:
-            # 只要求非停牌交易日；整段停牌 -> 无需 60m 数据（空集视为满足）。
-            expected = [int(r[0]) for r in daily_active_rows if not int(r[1] or 0)]
-            return all(_exact_day(d) for d in expected)
-        expected = list(self.get_trading_dates(b, e))
-        if not expected:
-            expected = sorted(slots_by_date)
-        if not expected:
+        if not expected_source:
             return False
-
-        return all(_exact_day(d) for d in expected)
+        expected = [
+            int(d) for d in expected_source if daily_status.get(int(d)) != 1
+        ]
+        if not expected:
+            # Every expected day is confirmed suspended -> nothing to fetch.
+            return True
+        for day in expected:
+            if day not in daily_status:
+                # A 60m day with no daily status row cannot be proven complete.
+                return False
+            if not _exact_day(day):
+                return False
+        return True
 
     def get_forward_daily_returns(
         self,

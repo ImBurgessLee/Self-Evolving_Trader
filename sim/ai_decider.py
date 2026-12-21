@@ -88,8 +88,10 @@ class AIDecider:
             self.stream_end()
 
     def _acc(self, usage):
-        self.usage["prompt"] += usage.get("prompt_tokens", 0)
-        self.usage["completion"] += usage.get("completion_tokens", 0)
+        # HTTP 200 + 合法 JSON 但 usage=None/缺字段/非数字时绝不能抛 AttributeError。
+        data = usage if isinstance(usage, dict) else {}
+        self.usage["prompt"] += _usage_count(data.get("prompt_tokens"))
+        self.usage["completion"] += _usage_count(data.get("completion_tokens"))
         self.usage["calls"] += 1
 
     def _observe(self, frame):
@@ -353,8 +355,10 @@ class AIDecider:
         sl = _f(d.get("sl"))
         tp1 = _f(d.get("tp1"))
         tp2 = _f(d.get("tp2"))
-        # 开仓单的 TP2 绝不允许缺失/非有限/低于 TP1；无法确认时安全回退为 TP1。
-        if action in ("place_stop", "place_limit") and side == "buy":
+        # A 股模式下开仓单的 TP2 缺失/非有限/低于 TP1 时安全回退为 TP1；
+        # 原版 market_rules=None（self.prompt_builder is None）保持原契约，不自动补齐。
+        if (action in ("place_stop", "place_limit") and side == "buy"
+                and self.prompt_builder is not None):
             if tp1 > 0.0 and (tp2 <= 0.0 or tp2 < tp1):
                 tp2 = tp1
             elif tp2 > 0.0 and tp1 <= 0.0:
@@ -436,6 +440,19 @@ def _f(v):
     except (TypeError, ValueError, OverflowError):
         return 0.0
     return x if math.isfinite(x) and x > 0.0 else 0.0
+
+
+def _usage_count(v) -> int:
+    """把 usage 的 token 字段安全转成非负整数；None/NaN/Inf/字符串一律计 0。"""
+    if v is None or isinstance(v, (bool, np.bool_)):
+        return 0
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(x) or x <= 0.0:
+        return 0
+    return int(x)
 
 
 def _clip_skip(v) -> int:

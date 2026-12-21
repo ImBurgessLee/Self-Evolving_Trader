@@ -801,6 +801,31 @@ class SelectionCardStore:
         source_filter = str(source_filter).strip().lower() if source_filter else None
         overlap_days = max(0, int(overlap_exclude_days or 0))
         raw = self.load_cards(regime)
+        # R2-P0-9: a card archived by a LATER cross-section was still active at
+        # this earlier as_of_date.  Include archived originals whose
+        # ``archived_at_as_of`` is strictly later than the query cutoff, then
+        # dedupe by card_id so a short archive replay is never double counted.
+        for archived_card in self._read_file(self._archive_path(regime)):
+            if not isinstance(archived_card, dict):
+                continue
+            archived_at = _date_to_int(archived_card.get("archived_at_as_of"))
+            if archived_at is None or archived_at <= cutoff:
+                # Unknown archive time, or already compressed at this cutoff:
+                # the card did not exist in that earlier cross-section.
+                continue
+            raw.append(archived_card)
+        seen_card_ids: set[Any] = set()
+        deduped_raw: list[dict] = []
+        for card in raw:
+            if not isinstance(card, dict):
+                continue
+            cid = card.get("card_id")
+            if cid is not None:
+                if cid in seen_card_ids:
+                    continue
+                seen_card_ids.add(cid)
+            deduped_raw.append(card)
+        raw = deduped_raw
         eligible = []
         for c in raw:
             if not isinstance(c, dict):
@@ -973,7 +998,12 @@ class SelectionCardStore:
                         continue
                     for c in dropped:
                         dropped_ids.add(id(c))
-                    archive_rows.extend(dropped)
+                        # Remember the cutoff that triggered compression: an
+                        # earlier backtest cross-section must still be able to
+                        # retrieve this card (it was alive at that point in time).
+                        archived = dict(c)
+                        archived["archived_at_as_of"] = cutoff
+                        archive_rows.append(archived)
                     changed = True
                     logs.append({
                         "regime": safe,

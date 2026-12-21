@@ -6,6 +6,8 @@ import logging
 import os
 import threading
 import time
+import contextvars
+from contextlib import contextmanager
 from pathlib import Path
 import httpx
 
@@ -22,6 +24,43 @@ _CFG_FILE = Path(__file__).resolve().parent.parent / "web" / ".model_cfg.json"
 OVERRIDE_BASE: str = ""
 OVERRIDE_MODEL: str = ""
 OVERRIDE_KEY: str = ""
+
+# 线程/任务级模型配置覆盖。A 股回测线程用 use_model_config(...) 隔离自己的
+# base/model/key，绝不修改模块级 OVERRIDE_*（原版实盘仍读全局配置）。
+_MODEL_CONFIG: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "sim_llm_model_config", default=None)
+
+
+def _normalize_usage(raw_usage) -> dict:
+    """模型接口的 usage 只能是 dict；None/字符串/数字一律安全降级为空 dict。"""
+    return raw_usage if isinstance(raw_usage, dict) else {}
+
+
+@contextmanager
+def use_model_config(*, base: str | None = None, model: str | None = None,
+                     key: str | None = None):
+    """在 with 块内使用独立模型配置，优先于模块级 OVERRIDE_*，退出即恢复。
+
+    基于 contextvars，因此线程之间天然隔离；嵌套使用时子上下文继承并覆盖父值。
+    """
+    current = _MODEL_CONFIG.get()
+    merged = dict(current) if isinstance(current, dict) else {}
+    if base is not None:
+        merged["base"] = _normalize_base(str(base))
+    if model is not None:
+        merged["model"] = str(model).strip()
+    if key is not None:
+        merged["key"] = str(key).strip()
+    token = _MODEL_CONFIG.set(merged)
+    try:
+        yield
+    finally:
+        _MODEL_CONFIG.reset(token)
+
+
+def _context_config() -> dict:
+    cfg = _MODEL_CONFIG.get()
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def _normalize_base(base: str) -> str:
@@ -95,29 +134,66 @@ def _key_default(base: str) -> str:
 def model_config() -> dict:
     """内部实现。"""
     base = _base()
-    key = OVERRIDE_KEY or _key_default(base)
+    try:
+        key = _key(base)
+    except RuntimeError:
+        key = ""
     return {
         "base": base,
         "model": _model(),
         "key_mask": _mask(key),
         "has_key": bool(key),
-        "is_custom": bool(OVERRIDE_BASE or OVERRIDE_MODEL or OVERRIDE_KEY),
+        "is_custom": bool(
+            _MODEL_CONFIG.get() is not None
+            or OVERRIDE_BASE or OVERRIDE_MODEL or OVERRIDE_KEY
+        ),
     }
 
 
-def _base() -> str:
+def _global_base() -> str:
     return OVERRIDE_BASE or BASE
 
 
+def _base() -> str:
+    # 上下文生效时（ctx is not None），未显式提供 base 只回退默认常量，
+    # 绝不串到模块级 OVERRIDE_BASE（那是原版实盘的全局配置）。
+    ctx = _MODEL_CONFIG.get()
+    if ctx is not None:
+        return (ctx.get("base") if isinstance(ctx, dict) else None) or BASE
+    return _global_base()
+
+
 def _model() -> str:
-    default = _LEGACY_MODEL if _base().rstrip("/") == _LEGACY_BASE.rstrip("/") else MODEL
+    base = _base()
+    default = _LEGACY_MODEL if base.rstrip("/") == _LEGACY_BASE.rstrip("/") else MODEL
+    ctx = _MODEL_CONFIG.get()
+    if ctx is not None:
+        value = ctx.get("model") if isinstance(ctx, dict) else None
+        return str(value).strip() if value else default
     return OVERRIDE_MODEL or default
 
 
 def _key(base: str) -> str:
-    key = OVERRIDE_KEY
-    if key and base.rstrip("/") == _base().rstrip("/"):
-        return key
+    endpoint = base.rstrip("/")
+    ctx = _MODEL_CONFIG.get()
+    if ctx is not None:
+        cfg = ctx if isinstance(ctx, dict) else {}
+        ctx_base = cfg.get("base")
+        # 上下文里的 key 优先；未提供时只回退环境变量/默认常量，
+        # 绝不回落模块级 OVERRIDE_KEY。
+        if ctx_base and endpoint == str(ctx_base).rstrip("/"):
+            ctx_key = cfg.get("key")
+            if ctx_key:
+                return str(ctx_key)
+        elif not ctx_base and cfg.get("key"):
+            return str(cfg.get("key"))
+        value = _key_default(base)
+        if not value:
+            raise RuntimeError("请先在设置页填写当前接口的 API Key")
+        return value
+
+    if OVERRIDE_KEY and endpoint == _global_base().rstrip("/"):
+        return OVERRIDE_KEY
     value = _key_default(base)
     if not value:
         raise RuntimeError("请先在设置页填写当前接口的 API Key")
@@ -148,7 +224,7 @@ def _post_primary(payload: dict, base: str, retries: int = 3):
                 d = r.json()
                 choice = d["choices"][0]
                 message = choice["message"]
-                return (message.get("content") or "", d.get("usage", {}),
+                return (message.get("content") or "", _normalize_usage(d.get("usage")),
                         choice.get("finish_reason"),
                         len(message.get("reasoning_content") or ""))
             last = f"HTTP {r.status_code}: {r.text[:200]}"
@@ -204,7 +280,7 @@ def _stream_chat(payload, base, sink, diagnostics=None):
                         sink(c, "content")
         else:
             diag["termination"] = "eof"
-    return "".join(content), usage
+    return "".join(content), _normalize_usage(usage)
 
 
 def chat(system: str, user: str, max_tokens: int | None = 2048,
@@ -235,7 +311,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
             if diagnostics is not None:
                 diagnostics.update(finish_reason=finish, termination="response",
                                    reasoning_chars=0, content_chars=len(content))
-            return content, usage
+            return content, _normalize_usage(usage)
         try:
             content, usage, finish, reasoning_chars = _post_primary(primary_payload, base, retries)
             if not content.strip():
@@ -243,7 +319,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
             if diagnostics is not None:
                 diagnostics.update(finish_reason=finish, termination="response",
                                    reasoning_chars=reasoning_chars, content_chars=len(content))
-            return content, usage
+            return content, _normalize_usage(usage)
         except Exception as primary_error:
             logger.debug("请求失败：%s", str(primary_error)[:120])
             recovered = request_policy.try_candidates(payload, httpx.post, parser)
@@ -253,7 +329,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
                 if diagnostics is not None:
                     diagnostics.update(finish_reason=finish, termination="response",
                                        reasoning_chars=0, content_chars=len(content))
-                return content, usage
+                return content, _normalize_usage(usage)
             raise primary_error
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
     last = None
@@ -270,7 +346,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
                     diagnostics.update(finish_reason=choice.get("finish_reason"), termination="response",
                                        reasoning_chars=len(message.get("reasoning_content") or ""),
                                        content_chars=len(content))
-                return content, d.get("usage", {})
+                return content, _normalize_usage(d.get("usage"))
             last = f"HTTP {r.status_code}: {r.text[:200]}"
             if r.status_code in (429, 524, 500, 502, 503):
                 time.sleep(2 * (attempt + 1))
@@ -327,13 +403,13 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 payload, validate=parser, order=order,
                 on_piece=sink, diagnostics=diagnostics)
             if recovered is not None:
-                return recovered[0], recovered[1]
+                return recovered[0], _normalize_usage(recovered[1])
             primary_error = None
             try:
                 text, usage = _stream_chat(primary_payload, base, sink, diagnostics)
                 if not text.strip():
                     raise RuntimeError("接口返回空内容")
-                return text, usage
+                return text, _normalize_usage(usage)
             except Exception as exc:
                 primary_error = exc
             logger.debug("请求失败：%s", str(primary_error)[:120])
@@ -343,7 +419,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 payload, parser, on_piece=sink, diagnostics=diagnostics)
             if recovered is not None:
                 logger.debug("已由备用链路接管（finish=%s）", recovered[2])
-                return recovered[0], recovered[1]
+                return recovered[0], _normalize_usage(recovered[1])
             recovered = request_policy.try_candidates(payload, httpx.post, parser)
             if recovered is not None:
                 text, usage, finish = recovered
@@ -352,7 +428,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                                        reasoning_chars=0, content_chars=len(text))
                 if sink:
                     sink(text, "content")
-                return text, usage
+                return text, _normalize_usage(usage)
             raise primary_error
         finally:
             stop.set()
@@ -394,7 +470,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                         sink(c, "content")
         else:
             diag["termination"] = "eof"
-    return "".join(content), usage
+    return "".join(content), _normalize_usage(usage)
 
 
 def extract_json(text: str) -> dict:

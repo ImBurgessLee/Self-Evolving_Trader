@@ -320,10 +320,9 @@ def _row_limit_prices(row: Any) -> tuple[float | None, float | None]:
 
 
 def _price_reference_text(df: pd.DataFrame | None, price_scale: float | None = None) -> str:
-    """归一化涨跌停带 + 1 tick 参考；不暴露真实价格或真实代码。"""
+    """归一化涨跌停带与报价规则；绝不暴露 scale、精确 tick 或可反推的真实价。"""
     if df is None or len(df) == 0:
         return ""
-    scale = _frame_price_scale(df, price_scale)
     parts: list[str] = []
     try:
         hi, lo = _row_limit_prices(df.iloc[-1])
@@ -335,16 +334,11 @@ def _price_reference_text(df: pd.DataFrame | None, price_scale: float | None = N
         parts.append(f"本棒归一化涨停价: {hi:.2f}（跌停价缺失）")
     elif lo is not None:
         parts.append(f"本棒归一化跌停价: {lo:.2f}（涨停价缺失）")
-    if scale is not None:
-        parts.append(
-            f"归一化最小变动单位: 1 tick = 0.01 * scale = {0.01 * scale:.6g} 归一化点"
-            f"（scale={scale:.6g}）"
-        )
-    else:
-        parts.append(
-            "归一化最小变动单位: 1 tick = 0.01 * scale 归一化点"
-            "（scale 为价格归一化比例，真实最小价位为 0.01 元）"
-        )
+    # 只给文字规则，不给比例数值/精确 tick：任何精确换算都会让模型反推锚点真实价。
+    parts.append(
+        "报价规则: upper/lower/entry/sl/tp1/tp2 一律使用归一化点；"
+        "真实最小变动单位已随价格同比缩放且不披露，请勿尝试反推真实价格。"
+    )
     return "；".join(parts)
 
 

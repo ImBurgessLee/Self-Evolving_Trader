@@ -75,6 +75,20 @@ def _bar_limit_down(bar) -> float | None:
     return None
 
 
+def _bar_pre_close(bar) -> float | None:
+    try:
+        if "pre_close" not in bar:
+            return None
+        val = bar["pre_close"]
+    except TypeError:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def _strict_bool_flag(val) -> bool:
     """严格解析 0/1、true/false 字符串；无法识别的非空值按不可执行 fail-closed。"""
     if val is None:
@@ -95,6 +109,37 @@ def _strict_bool_flag(val) -> bool:
         return False
     # 未知取值无法证明可成交 -> fail-closed。
     return True
+
+
+def _st_tristate(bar) -> bool | None:
+    """三态解析 is_st：True=ST，False=确认非 ST，None=未知/缺值。
+
+    平价板缺跌停价时，未知 ST 必须按 5% 保守阈值判定，不能按普通股 10%
+    放行，否则 5% 一字跌停会被错误标成可执行。
+    """
+    try:
+        if "is_st" not in bar:
+            return None
+        raw = bar["is_st"]
+    except (KeyError, TypeError):
+        return None
+    if raw is None:
+        return None
+    try:
+        if pd.isna(raw):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return float(raw) != 0.0
+    text = str(raw).strip().lower()
+    if text in ("1", "1.0", "true", "yes", "y", "t"):
+        return True
+    if text in ("0", "0.0", "false", "no", "n", "f"):
+        return False
+    return None
 
 
 def _bar_not_executable(bar) -> bool:
@@ -143,6 +188,24 @@ def _bar_not_executable(bar) -> bool:
             return True
         if o <= lo_lim + 1e-6 and h <= lo_lim + 1e-6:
             return True
+    else:
+        # 缺跌停价时与 AShareRules.is_sell_blocked 对称 fail-closed：
+        # 平价一字板 + 无昨收无法证明非跌停；有昨收按 -9.5%/-4.5%(ST) 判断。
+        try:
+            o, h, lo, c = (float(bar["open"]), float(bar["high"]),
+                           float(bar["low"]), float(bar["close"]))
+        except (KeyError, TypeError, ValueError):
+            return True
+        flat = (abs(o - h) < 1e-6 and abs(h - lo) < 1e-6 and abs(lo - c) < 1e-6)
+        if flat:
+            pre_close = _bar_pre_close(bar)
+            if pre_close is None:
+                return True
+            gain = c / pre_close - 1.0
+            # 已知非 ST 用 -9.5%；ST 或未知状态都按 -4.5% 保守判定。
+            threshold = 0.095 if _st_tristate(bar) is False else 0.045
+            if gain <= -(threshold - 1e-9):
+                return True
     return False
 
 

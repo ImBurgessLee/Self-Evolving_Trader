@@ -44,6 +44,23 @@ def _finite_or_none(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _tri_state_flag(val: Any) -> int | None:
+    """Parse a historical 0/1 flag; missing/NaN stays unknown (``None``)."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, float) and math.isnan(val):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return 1 if f != 0.0 else 0
+
+
 def _amount_to_yuan(val: Any) -> float | None:
     """Normalize an average-amount field to yuan.
 
@@ -295,8 +312,14 @@ def _passes_hard_filters(row: pd.Series | dict, *, as_of_date: int | None = None
         return False
 
     name = str(row.get("name", row.get("stock_name", "")))
-    is_st = row.get("is_st")
-    if (is_st is True or (isinstance(is_st, (int, float)) and not (isinstance(is_st, float) and math.isnan(is_st)) and int(is_st) == 1)) or _is_st_name(name):
+    # Historical ST is authoritative whenever the cross-section row carries a
+    # definite 0/1.  A stale CURRENT stock_meta name (which may contain "ST")
+    # must never override a valid historical is_st=0 record.
+    hist_st = _tri_state_flag(row.get("is_st"))
+    if hist_st == 1:
+        return False
+    if hist_st is None and _is_st_name(name):
+        # Unknown history: fail closed on the current name.
         return False
 
     is_susp = row.get("is_suspended")
@@ -374,7 +397,9 @@ def _passes_hard_filters(row: pd.Series | dict, *, as_of_date: int | None = None
             # 平价一字板无法证明不是涨停板：limit_up/high_limited、pre_close、
             # pct_chg 全部缺失时 fail-closed，绝不放行。
             proven_non_limit = hi_lim is not None and hi_lim > 0
-            st_flag = is_st is True or _is_st_name(name)
+            # Definite historical ST wins; only fall back to the current name when
+            # the historical flag is genuinely unknown.
+            st_flag = (hist_st == 1) if hist_st is not None else _is_st_name(name)
             limit = 0.045 if st_flag else 0.095
             if pre_close is not None and pre_close > 0:
                 gain = c / pre_close - 1.0
@@ -673,31 +698,45 @@ class AISelector:
         def _skip(
             thesis: str,
             *,
+            status: str = "model_skip",
             audit: dict | None = None,
             trace: dict | None = None,
             usage: dict | None = None,
+            error_detail: str | None = None,
+            audit_violations: list[str] | None = None,
         ) -> dict:
             payload = {
                 "select": "skip",
+                # Explicit status lets upstream distinguish a model-initiated
+                # skip from an execution/audit failure.
+                "status": status,
                 "regime": regime,
                 "thesis": thesis,
                 "candidates_seen": len(cands),
                 "prompt_audit": audit or {"ok": True, "leaks": []},
                 "usage": usage or {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0},
             }
+            if error_detail is not None:
+                payload["error_detail"] = error_detail
+            if audit_violations is not None:
+                payload["audit_violations"] = list(audit_violations)
             if trace is not None:
                 payload["trace"] = trace
                 payload["model_regime_raw"] = None
             return payload
 
         if not cands:
-            return _skip("候选池为空，跳过本局。")
+            return _skip("候选池为空，跳过本局。", status="no_candidates")
 
         try:
             from sim import llm
         except Exception as exc:
             _logger.warning("AISelector: unable to import sim.llm: %s", exc)
-            return _skip(f"选股模型不可用，已跳过：{type(exc).__name__}")
+            return _skip(
+                f"选股模型不可用，已跳过：{type(exc).__name__}",
+                status="llm_error",
+                error_detail=f"{type(exc).__name__}: {exc}"[:500],
+            )
 
         safe_cands = _strip_candidates_for_prompt(
             [c for c in cands if isinstance(c, dict)]
@@ -720,7 +759,11 @@ class AISelector:
             system, user = build_select_prompt(safe_ctx, safe_cands, selection_cards_text)
         except Exception as exc:
             _logger.warning("AISelector: prompt build failed: %s", exc, exc_info=True)
-            return _skip(f"选股提示词构建失败，已跳过：{type(exc).__name__}")
+            return _skip(
+                f"选股提示词构建失败，已跳过：{type(exc).__name__}",
+                status="llm_error",
+                error_detail=f"{type(exc).__name__}: {exc}"[:500],
+            )
 
         f_codes = [str(c.get("code", "")).strip() for c in cands if c.get("code")]
         f_names = [str(c.get("name", "")).strip() for c in cands if c.get("name")]
@@ -729,12 +772,15 @@ class AISelector:
             # P0-2: 审计不过就不发外网请求，直接返回被拦截结果。
             blocked_audit = dict(audit)
             blocked_audit["blocked"] = True
+            violations = [str(v) for v in (blocked_audit.get("leaks") or [])]
             return {
                 "select": "skip",
+                "status": "audit_blocked",
                 "regime": regime,
                 "thesis": "选股提示词审计未通过（疑似信息泄露），已拦截外发调用。",
                 "candidates_seen": len(cands),
                 "prompt_audit": blocked_audit,
+                "audit_violations": violations,
                 "model_regime_raw": None,
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0},
                 "trace": {
@@ -752,17 +798,15 @@ class AISelector:
                 system, user,
                 max_tokens=self.max_tokens, temperature=self.temperature,
             )
-            d = llm.extract_json(txt)
-            if not isinstance(d, dict):
-                raise ValueError("LLM JSON root is not an object")
         except Exception as exc:
-            # A single model/parse failure must never abort a whole backtest run.
+            # A single network/model failure must never abort a whole backtest run.
             _logger.warning(
-                "AISelector: model call / JSON parse failed, skipping: %s: %s",
+                "AISelector: model call failed, skipping: %s: %s",
                 type(exc).__name__, exc,
             )
             return _skip(
-                f"选股模型调用或解析失败，已安全跳过：{type(exc).__name__}",
+                f"选股模型调用失败，已安全跳过：{type(exc).__name__}",
+                status="llm_error",
                 audit=audit,
                 trace={
                     "phase": "select",
@@ -771,18 +815,35 @@ class AISelector:
                     "raw_output": str(txt or "")[:4000],
                     "error": str(exc)[:500],
                 },
+                error_detail=str(exc)[:500],
             )
 
-        sel = str(d.get("select", "skip")).strip()
+        try:
+            d = llm.extract_json(txt)
+            if not isinstance(d, dict):
+                raise ValueError("LLM JSON root is not an object")
+        except Exception as exc:
+            _logger.warning(
+                "AISelector: JSON parse failed, skipping: %s: %s",
+                type(exc).__name__, exc,
+            )
+            return _skip(
+                f"选股模型响应解析失败，已安全跳过：{type(exc).__name__}",
+                status="parse_error",
+                audit=audit,
+                trace={
+                    "phase": "select",
+                    "system": system[:4000],
+                    "user": user[:12000],
+                    "raw_output": str(txt or "")[:4000],
+                    "error": str(exc)[:500],
+                },
+                error_detail=str(exc)[:500],
+            )
+
         valid_aliases = {
             str(c.get("alias")) for c in cands if isinstance(c, dict) and c.get("alias")
         }
-        if sel != "skip" and sel not in valid_aliases:
-            sel = "skip"
-        rep_regime = str(d.get("regime") or "").strip()
-        model_regime_raw = rep_regime
-        if not rep_regime or (SELECTION_REGIMES and rep_regime not in SELECTION_REGIMES):
-            rep_regime = regime
         usage = usage if isinstance(usage, dict) else {}
 
         def _usage_int(key: str) -> int:
@@ -791,22 +852,73 @@ class AISelector:
             except (TypeError, ValueError, OverflowError):
                 return 0
 
+        call_usage = {
+            "prompt_tokens": _usage_int("prompt_tokens"),
+            "completion_tokens": _usage_int("completion_tokens"),
+            "calls": 1,
+        }
+        trace = {
+            "phase": "select",
+            "system": system[:4000],
+            "user": user[:12000],
+            "raw_output": str(txt)[:4000],
+        }
+
+        # 合法 JSON 也必须严格校验 select：只有字符串 "skip" 才是模型主动跳过；
+        # 缺字段 / null / 非字符串 / 未知别名一律 parse_error，绝不吞成 model_skip。
+        raw_select = d.get("select") if "select" in d else None
+        if not isinstance(raw_select, str):
+            if "select" not in d:
+                detail = "LLM JSON 缺少 select 字段（需为候选 alias 字符串或 'skip'）"
+            else:
+                detail = (
+                    "LLM JSON select 字段必须为字符串，实际为 "
+                    f"{type(raw_select).__name__}: {raw_select!r}"
+                )[:500]
+            _logger.warning("AISelector: invalid select field: %s", detail)
+            return _skip(
+                "选股模型响应 select 字段非法，已安全跳过。",
+                status="parse_error",
+                audit=audit,
+                usage=call_usage,
+                trace=trace,
+                error_detail=detail,
+            )
+
+        sel = raw_select.strip()
+        if sel.lower() == "skip":
+            sel = "skip"
+            status = "model_skip"
+        elif sel in valid_aliases:
+            status = "ok"
+        else:
+            detail = (
+                f"LLM JSON select 别名未知: {sel!r}；候选 alias 为 "
+                f"{sorted(valid_aliases)}，只允许这些 alias 或 'skip'"
+            )[:500]
+            _logger.warning("AISelector: unknown select alias: %s", detail)
+            return _skip(
+                "选股模型响应 select 别名非法，已安全跳过。",
+                status="parse_error",
+                audit=audit,
+                usage=call_usage,
+                trace=trace,
+                error_detail=detail,
+            )
+
+        rep_regime = str(d.get("regime") or "").strip()
+        model_regime_raw = rep_regime
+        if not rep_regime or (SELECTION_REGIMES and rep_regime not in SELECTION_REGIMES):
+            rep_regime = regime
+
         return {
             "select": sel,
+            "status": status,
             "regime": rep_regime or regime,
             "model_regime_raw": model_regime_raw,
             "thesis": str(d.get("thesis") or "")[:500],
             "candidates_seen": len(cands),
             "prompt_audit": audit,
-            "usage": {
-                "prompt_tokens": _usage_int("prompt_tokens"),
-                "completion_tokens": _usage_int("completion_tokens"),
-                "calls": 1,
-            },
-            "trace": {
-                "phase": "select",
-                "system": system[:4000],
-                "user": user[:12000],
-                "raw_output": str(txt)[:4000],
-            },
+            "usage": call_usage,
+            "trace": trace,
         }

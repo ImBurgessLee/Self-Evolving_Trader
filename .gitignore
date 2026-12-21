@@ -29,6 +29,7 @@ viz/index.json
 
 # 用户在设置页填的模型 base/model/key（含密钥，绝不提交）
 web/.model_cfg.json
+web/.ashare_model_cfg.json
 
 # 实战页的设置存盘和挂单热力图存盘（本机运行数据，不提交）
 web/.live_settings.json

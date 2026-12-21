@@ -670,6 +670,58 @@ class TestCache(unittest.TestCase):
         self.assertFalse(self.cache.has_60m_coverage(
             "600519.SH", d1, d1, trading_dates=[d1]))
 
+    def test_upsert_daily_bars_is_suspended_coalesce(self) -> None:
+        base = {
+            "code": "600000.SH", "trade_date": 20240102,
+            "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0,
+            "volume": 1000.0, "amount": 10000.0,
+        }
+        self.cache.upsert_daily_bars([dict(base, is_suspended=1)])
+        row = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertEqual(int(row["is_suspended"]), 1)
+
+        # A re-ingest without the suspension field must store NULL and let the
+        # ON CONFLICT COALESCE preserve the confirmed historical marker.
+        self.cache.upsert_daily_bars([dict(base, close=10.1)])
+        row2 = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertEqual(int(row2["is_suspended"]), 1)
+        self.assertAlmostEqual(float(row2["close"]), 10.1)
+
+        # NaN is also "unknown": it must not overwrite the stored marker.
+        self.cache.upsert_daily_bars([dict(base, is_suspended=float("nan"))])
+        self.assertEqual(
+            int(self.cache.get_cross_section(20240102).iloc[0]["is_suspended"]), 1)
+
+        # An explicitly known resumption (0) is a real state change and applies.
+        self.cache.upsert_daily_bars([dict(base, is_suspended=0)])
+        self.assertEqual(
+            int(self.cache.get_cross_section(20240102).iloc[0]["is_suspended"]), 0)
+
+        # Brand-new rows without a flag stay NULL (unknown), never 0.
+        self.cache.upsert_daily_bars([dict(base, trade_date=20240103)])
+        fresh = self.cache.get_cross_section(20240103).iloc[0]
+        self.assertTrue(pd.isna(fresh["is_suspended"]))
+
+    def test_has_60m_coverage_calendar_denominator_and_missing_daily(self) -> None:
+        d1, d2, d3 = 20240102, 20240103, 20240104
+        self.cache.upsert_calendar([d1, d2, d3])
+        # d3 is confirmed suspended; d1/d3 have daily rows.
+        self.cache.upsert_daily_bars(_make_daily_records(
+            "600519.SH", [d1, d3], [10.0, 10.0], suspended={d3}))
+        # 60m rows exist for d2, but d2 has NO daily status row: the day cannot
+        # be proven complete, even though 4 slots are present.
+        self.cache.upsert_bars_60m(_make_60m_records("600519.SH", [d1, d2]))
+        self.assertFalse(self.cache.has_60m_coverage("600519.SH", d1, d3))
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d3, trading_dates=[d1, d2, d3]))
+
+        # Add the missing daily status row for d2 -> coverage now passes.
+        self.cache.upsert_daily_bars(_make_daily_records("600519.SH", [d2], [10.0]))
+        self.assertTrue(self.cache.has_60m_coverage("600519.SH", d1, d3))
+        # Explicit trading_dates still drop the confirmed suspended day.
+        self.assertTrue(self.cache.has_60m_coverage(
+            "600519.SH", d1, d3, trading_dates=[d1, d3]))
+
     def test_wilder_atr_ignores_non_positive_and_nan_prices(self) -> None:
         rows = [
             {"high": 10.0 + i * 0.1, "low": 9.0 + i * 0.1, "close": 9.5 + i * 0.1}
@@ -684,6 +736,22 @@ class TestCache(unittest.TestCase):
         self.assertTrue(pd.notna(atr.iloc[16]))
         self.assertGreater(float(atr.iloc[16]), 0.0)
         self.assertLess(float(atr.iloc[16]), 5.0)
+
+    def test_resumed_daily_atr_uses_close_before_suspension(self) -> None:
+        code = "600519.SH"
+        dates = list(range(20240102, 20240118))
+        records = _make_daily_records(code, dates[:14] + dates[-1:], [10.0] * 15)
+        records[-1].update(open=19.0, high=20.0, low=19.0, close=19.5)
+        self.cache.upsert_daily_bars(records)
+        GD._upsert_suspension_status_rows(
+            self.cache, [{"code": code, "trade_date": dates[-2], "is_st": 0}],
+        )
+        adjusted = self.cache.load_daily_adjusted(code, dates[-1])
+        self.assertEqual(list(adjusted["trade_date"]), dates)
+        self.assertTrue(pd.isna(adjusted.iloc[-2]["close"]))
+        self.assertEqual(int(adjusted.iloc[-2]["is_suspended"]), 1)
+        self.assertAlmostEqual(adjusted.iloc[-1]["atr"], (13 * 1.0 + 10.0) / 14)
+        self.assertAlmostEqual(_wilder_atr(adjusted, 1).iloc[-1], 10.0)
 
     def test_stale_index_window_and_industry_ranks_log_warnings(self) -> None:
         dates = [20240102, 20240103]
@@ -1103,6 +1171,424 @@ class TestGalaxyDataOffline(unittest.TestCase):
             finally:
                 cache.close()
 
+    def test_sync_daily_partial_factor_failure_keeps_healthy_and_old_rows(self) -> None:
+        for isolated_error in (False, True):
+            with self.subTest(isolated_error=isolated_error):
+                self._check_partial_factor_failure(isolated_error)
+
+    def _check_partial_factor_failure(self, isolated_error: bool) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "partial_factor.sqlite")
+            try:
+                # Old rows for the eventually-failing code must survive verbatim.
+                cache.upsert_daily_bars([{
+                    "code": "000001.SZ", "trade_date": 20250102,
+                    "open": 20.0, "high": 20.5, "low": 19.5, "close": 20.0,
+                    "volume": 1000.0, "amount": 20000.0,
+                    "adj_factor": 2.0, "is_suspended": 1, "is_st": 0,
+                }])
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])
+                client._market.query_kline.return_value = {
+                    "600519.SH": day_df, "000001.SZ": day_df,
+                }
+                # 000001.SZ is missing from the factor payload (e.g. an
+                # incomplete shared local HDF5); the targeted refetch also fails.
+                healthy_factors = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[20250102, 20250103])
+
+                def fetch_factors(codes, **kwargs):
+                    if isolated_error and codes == ["000001.SZ"]:
+                        raise OSError("isolated symbol unavailable")
+                    return healthy_factors
+
+                client._base.get_backward_factor.side_effect = fetch_factors
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH", "000001.SZ"], 20250102, 20250103)
+                # Healthy stock writes both days; failing stock writes nothing.
+                self.assertEqual(written, 2)
+                self.assertEqual(
+                    [f["code"] for f in client.last_factor_failures], ["000001.SZ"])
+                self.assertEqual(
+                    client.last_factor_failures[0]["reason"],
+                    "factor_fetch_error" if isolated_error else "missing_factor",
+                )
+
+                healthy = cache.get_cross_section(20250103)
+                self.assertEqual(list(healthy["code"]), ["600519.SH"])
+                self.assertAlmostEqual(
+                    float(healthy.iloc[0]["adj_factor"]), 1.0)
+
+                # The failed code keeps its old 20250102 row untouched and has
+                # no 20250103 row (its stale factor could fabricate a fake move).
+                old = cache.get_cross_section(20250102)
+                old = old[old["code"] == "000001.SZ"].iloc[0]
+                self.assertAlmostEqual(float(old["adj_factor"]), 2.0)
+                self.assertAlmostEqual(float(old["close"]), 20.0)
+                self.assertEqual(int(old["is_suspended"]), 1)
+                self.assertTrue(
+                    cache.get_cross_section(20250103)
+                    .pipe(lambda d: d[d["code"] == "000001.SZ"]).empty
+                )
+            finally:
+                cache.close()
+
+    def test_sync_daily_bypasses_incomplete_shared_hdf5_factor_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "shared_h5.sqlite")
+            try:
+                # Simulate the pilot-era shared HDF5: it only knows 600519.SH.
+                info_dir = (Path(tmp) / "info").resolve()
+                h5_dir = info_dir / "basedata" / "backward_factor"
+                h5_dir.mkdir(parents=True)
+                h5_path = h5_dir / "backward_factor.h5"
+                pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[20250102, 20250103],
+                ).to_hdf(h5_path, key="backward_factor", mode="w")
+
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])
+                client._market.query_kline.return_value = {
+                    "600519.SH": day_df, "000001.SZ": day_df,
+                }
+                calls: list[tuple[list[str], Path, bool]] = []
+
+                def fake_factor(codes, local_path, is_local=True):
+                    calls.append((list(codes), Path(local_path).resolve(), is_local))
+                    return pd.DataFrame(
+                        {"600519.SH": [1.0, 1.0], "000001.SZ": [1.0, 1.0]},
+                        index=[20250102, 20250103],
+                    )
+
+                client._base.get_backward_factor.side_effect = fake_factor
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH", "000001.SZ"], 20250102, 20250103)
+                self.assertEqual(written, 4)
+                self.assertEqual(client.last_factor_failures, [])
+                # The incomplete shared store was never passed to AmazingData,
+                # so its original pilot-only contents must remain intact.
+                for _codes, path, _is_local in calls:
+                    self.assertNotEqual(path, info_dir)
+                self.assertEqual(
+                    list(pd.read_hdf(h5_path, key="backward_factor").columns),
+                    ["600519.SH"],
+                )
+            finally:
+                cache.close()
+
+    def test_sync_daily_factor_prefix_missing_skips_only_that_stock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "prefix_factor.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])
+                client._market.query_kline.return_value = {
+                    "600519.SH": day_df, "000001.SZ": day_df,
+                }
+                # 000001.SZ's factor series starts only on the second bar date:
+                # forward-filling it backwards would fabricate a stale factor.
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0], "000001.SZ": [float("nan"), 1.0]},
+                    index=[20250102, 20250103],
+                )
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH", "000001.SZ"], 20250102, 20250103)
+                self.assertEqual(written, 2)
+                self.assertEqual(
+                    [f["code"] for f in client.last_factor_failures], ["000001.SZ"])
+                self.assertEqual(
+                    client.last_factor_failures[0]["reason"], "factor_prefix_missing")
+                self.assertTrue(
+                    cache.get_cross_section(20250102)
+                    .pipe(lambda d: d[d["code"] == "000001.SZ"]).empty
+                )
+                self.assertEqual(len(cache.get_cross_section(20250103)), 1)
+            finally:
+                cache.close()
+
+    def test_sync_daily_stale_factor_tail_refuses_write_after_isolated_refetch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "tail_factor.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])
+                client._market.query_kline.return_value = {"600519.SH": day_df}
+                # Factor series only covers the window's first day, so the
+                # second day (potential ex-rights day) would reuse a stale
+                # factor if forward-filled.  Both the initial fetch and the
+                # isolated targeted refetch return this stale series.
+                stale = pd.DataFrame(
+                    {"600519.SH": [1.0]}, index=[20250102])
+                client._base.get_backward_factor.return_value = stale
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH"], 20250102, 20250103)
+                self.assertEqual(written, 0)
+                self.assertEqual(
+                    [f["code"] for f in client.last_factor_failures],
+                    ["600519.SH"])
+                self.assertEqual(
+                    client.last_factor_failures[0]["reason"],
+                    "factor_tail_missing")
+                # No bar may be written with a factor that stops before the tail.
+                self.assertTrue(cache.get_cross_section(20250102).empty)
+                # At least one targeted isolated refetch was attempted.
+                self.assertGreaterEqual(
+                    client._base.get_backward_factor.call_count, 2)
+            finally:
+                cache.close()
+
+    def test_sync_daily_stale_factor_tail_refetch_can_repair_and_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "tail_repair.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 5.1,
+                     "high": 5.25, "low": 5.05, "close": 5.15,
+                     "volume": 1200, "amount": 6000},
+                ])
+                client._market.query_kline.return_value = {"600519.SH": day_df}
+                client._base.get_backward_factor.side_effect = [
+                    pd.DataFrame({"600519.SH": [2.0]}, index=[20250102]),
+                    pd.DataFrame({"600519.SH": [2.0, 1.0]},
+                                 index=[20250102, 20250103]),
+                ]
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH"], 20250102, 20250103)
+                self.assertEqual(written, 2)
+                self.assertEqual(client.last_factor_failures, [])
+                tail = cache.get_cross_section(20250103).iloc[0]
+                self.assertAlmostEqual(float(tail["adj_factor"]), 1.0)
+                self.assertAlmostEqual(float(tail["close"]), 5.15)
+            finally:
+                cache.close()
+
+    def test_sync_daily_first_factor_population_uses_isolated_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "first_factor.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                ])}
+                calls: list[Path] = []
+
+                def fake_factor(codes, local_path, is_local=True):
+                    calls.append(Path(local_path).resolve())
+                    return pd.DataFrame(
+                        {"600519.SH": [1.0]}, index=[20250102])
+
+                client._base.get_backward_factor.side_effect = fake_factor
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                self.assertEqual(
+                    client.sync_daily_bars(
+                        cache, ["600519.SH"], 20250102, 20250102), 1)
+                info_dir = (Path(tmp) / "info").resolve()
+                self.assertTrue(calls)
+                # 首次没有共享 HDF5 时也必须走隔离临时路径，避免并发写冲突。
+                for path in calls:
+                    self.assertNotEqual(path, info_dir)
+            finally:
+                cache.close()
+
+    def test_sync_daily_suspended_day_without_kline_writes_status_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "susp_status.sqlite")
+            try:
+                d1, d2, d3 = 20250102, 20250103, 20250106
+                cache.upsert_calendar([d1, d2, d3])
+                client = self._mock_sync_client(tmp)
+                # d2 is confirmed suspended and has no daily K-line at all.
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 6), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])}
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[d1, d3])
+                client._info.get_history_stock_status.return_value = pd.DataFrame([
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": d1,
+                     "IS_ST_SEC": 0, "IS_SUSP_SEC": 0, "PRECLOSE": 10.0,
+                     "HIGH_LIMITED": 11.0, "LOW_LIMITED": 9.0},
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": d2,
+                     "IS_ST_SEC": 0, "IS_SUSP_SEC": 1, "PRECLOSE": 10.0,
+                     "HIGH_LIMITED": 0.0, "LOW_LIMITED": 0.0},
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": d3,
+                     "IS_ST_SEC": 0, "IS_SUSP_SEC": 0, "PRECLOSE": 10.0,
+                     "HIGH_LIMITED": 11.0, "LOW_LIMITED": 9.0},
+                ])
+
+                written = client.sync_daily_bars(
+                    cache, ["600519.SH"], d1, d3)
+                self.assertEqual(written, 3)  # 2 bars + 1 suspension status row
+                self.assertEqual(client.last_factor_failures, [])
+                susp = cache.get_cross_section(d2)
+                self.assertEqual(list(susp["code"]), ["600519.SH"])
+                self.assertEqual(int(susp.iloc[0]["is_suspended"]), 1)
+                for col in ("open", "high", "low", "close"):
+                    self.assertTrue(pd.isna(susp.iloc[0][col]), col)
+
+                # has_60m_coverage must exclude the confirmed suspension day.
+                cache.upsert_bars_60m(_make_60m_records("600519.SH", [d1, d3]))
+                self.assertTrue(
+                    cache.has_60m_coverage("600519.SH", d1, d3))
+            finally:
+                cache.close()
+
+    def test_sync_daily_single_side_official_limit_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "one_side.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])}
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[20250102, 20250103])
+                client._info.get_history_stock_status.return_value = pd.DataFrame([
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": 20250102,
+                     "IS_ST_SEC": 0, "IS_SUSP_SEC": 0, "PRECLOSE": 10.0,
+                     "HIGH_LIMITED": 11.2, "LOW_LIMITED": float("nan")},
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": 20250103,
+                     "IS_ST_SEC": 0, "IS_SUSP_SEC": 0, "PRECLOSE": 10.0,
+                     "HIGH_LIMITED": float("nan"), "LOW_LIMITED": 8.8},
+                ])
+
+                client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250103)
+                d1 = cache.get_cross_section(20250102).iloc[0]
+                # Official upper limit wins; only the missing lower side is calc'd.
+                self.assertAlmostEqual(float(d1["high_limited"]), 11.2, places=6)
+                self.assertAlmostEqual(float(d1["low_limited"]), 9.0, places=6)
+                d2 = cache.get_cross_section(20250103).iloc[0]
+                self.assertAlmostEqual(float(d2["high_limited"]), 11.0, places=6)
+                self.assertAlmostEqual(float(d2["low_limited"]), 8.8, places=6)
+            finally:
+                cache.close()
+
+    def test_sync_daily_nan_status_flags_stay_null_and_preserve_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "nan_status.sqlite")
+            try:
+                cache.upsert_daily_bars([{
+                    "code": "600519.SH", "trade_date": 20250102,
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000.0, "amount": 10000.0,
+                    "adj_factor": 1.0, "is_st": 1, "is_suspended": 1,
+                }])
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])}
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[20250102, 20250103])
+                client._info.get_history_stock_status.return_value = pd.DataFrame([
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": 20250102,
+                     "IS_ST_SEC": float("nan"), "IS_SUSP_SEC": None,
+                     "PRECLOSE": 10.0, "HIGH_LIMITED": 11.0, "LOW_LIMITED": 9.0},
+                    {"MARKET_CODE": "600519.SH", "TRADE_DATE": 20250103,
+                     "IS_ST_SEC": float("nan"), "IS_SUSP_SEC": float("nan"),
+                     "PRECLOSE": 10.0, "HIGH_LIMITED": 11.0, "LOW_LIMITED": 9.0},
+                ])
+
+                client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250103)
+                # Existing confirmed markers survive the NaN status re-sync.
+                d1 = cache.get_cross_section(20250102).iloc[0]
+                self.assertEqual(int(d1["is_st"]), 1)
+                self.assertEqual(int(d1["is_suspended"]), 1)
+                # Brand-new rows store NULL, never a fabricated 0.
+                d2 = cache.get_cross_section(20250103).iloc[0]
+                self.assertTrue(pd.isna(d2["is_st"]))
+                self.assertTrue(pd.isna(d2["is_suspended"]))
+            finally:
+                cache.close()
+
+    def test_sync_daily_factor_service_exception_raises_factor_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "factor_down.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                ])}
+                client._base.get_backward_factor.side_effect = RuntimeError("factor down")
+                client._info.get_history_stock_status.return_value = pd.DataFrame([{
+                    "MARKET_CODE": "000001.SZ", "TRADE_DATE": 20250102, "IS_SUSP_SEC": 1,
+                }])
+                for failure in (OSError("factor down"), None):
+                    with self.subTest(failure=failure):
+                        client._base.get_backward_factor.side_effect = failure
+                        client._base.get_backward_factor.return_value = pd.DataFrame()
+                        with self.assertRaises(FactorDataUnavailable):
+                            client.sync_daily_bars(
+                                cache, ["600519.SH", "000001.SZ"], 20250102, 20250102)
+                        self.assertEqual(
+                            [f["code"] for f in client.last_factor_failures], ["600519.SH"])
+                        rows = cache.get_cross_section(20250102)
+                        self.assertEqual(list(rows["code"]), ["000001.SZ"])
+                        self.assertEqual(int(rows.iloc[0]["is_suspended"]), 1)
+                        self.assertTrue(pd.isna(rows.iloc[0]["close"]))
+            finally:
+                cache.close()
+
     def test_ensure_60m_bars_rechecks_coverage_after_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = AShareCache(Path(tmp) / "recheck.sqlite")
@@ -1212,6 +1698,19 @@ class TestAnonymizer(unittest.TestCase):
         self.assertTrue(A.audit_no_leak("日期 20250102", ["600519.SH"], ["贵州茅台"]))
         # 任意交易所后缀代码，即使不在禁用清单里也必须被抓到。
         self.assertTrue(A.audit_no_leak("参考 000858.SZ", [], []))
+        # P0-4: 裸代码边界必须与小数位严格区分。
+        # 0.301205 只是归一化价格，即使 301205.SZ 在禁用清单中也绝不误杀。
+        self.assertEqual(
+            A.audit_no_leak("归一化价格 0.301205", ["301205.SZ"], []), [])
+        self.assertEqual(
+            A.audit_no_leak("归一化价格 0.301205", ["301205"], []), [])
+        # 句末标点不是小数：代码 600519. 必须在两条路径都命中。
+        self.assertTrue(any(
+            "600519" in v
+            for v in A.audit_no_leak("代码 600519.", ["600519.SH"], [])))
+        self.assertTrue(any(
+            "600519" in v
+            for v in A.audit_no_leak("代码 600519.", ["600519"], [])))
 
     def test_audit_free_text_and_card_payload(self) -> None:
         self.assertEqual(
@@ -1224,6 +1723,12 @@ class TestAnonymizer(unittest.TestCase):
         self.assertTrue(A.audit_free_text("688981 走势"))
         # 无禁区参数的裸 6 位数字：普通成交量不该误报。
         self.assertEqual(A.audit_free_text("成交量 123456 手"), [])
+        # P0-4: 小数内部的 6 位数字不是裸代码；句末点号仍是裸代码。
+        self.assertEqual(
+            A.audit_free_text("归一化价格 0.301205", ["301205.SZ"], []), [])
+        self.assertTrue(any(
+            "Leaked bare A-share code: 600519" in v
+            for v in A.audit_free_text("代码 600519.", ["600519.SH"], [])))
 
         leaky = {
             "thesis": "类似 600519 的形态", "reason": "回踩买入",

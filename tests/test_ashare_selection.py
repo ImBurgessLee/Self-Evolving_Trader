@@ -2655,6 +2655,167 @@ class TestSelectionContractClosure(unittest.TestCase):
         self.assertEqual(chosen["slice_tag"], "sector-leaders")
         self.assertEqual(chosen["sector_rank"], 2)
 
+    def test_historical_is_st_zero_not_overridden_by_current_st_name(self) -> None:
+        # The cross-section carries a definite historical is_st=0; a stale current
+        # stock_meta name containing "ST" must NOT override it.
+        base = {
+            "code": "600001.SH", "name": "ST示例", "is_st": 0,
+            "volume": 1_000_000.0,
+            "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+            "pre_close": 10.0, "list_date": 20150101,
+        }
+        self.assertTrue(_passes_hard_filters(
+            base, as_of_date=20240101, check_amount=False))
+
+        # A definite historical is_st=1 always blocks, regardless of the name.
+        self.assertFalse(_passes_hard_filters(
+            dict(base, name="示例", is_st=1),
+            as_of_date=20240101, check_amount=False,
+        ))
+
+        # Only genuinely unknown history falls back to the current name.
+        unknown = dict(base, name="ST示例")
+        unknown.pop("is_st")
+        self.assertFalse(_passes_hard_filters(
+            unknown, as_of_date=20240101, check_amount=False))
+
+        # One-word board uses the historical flag for the ST limit rate: a +6%
+        # board passes with is_st=0 (main-board 10%) but not as an ST 5% board.
+        one_word = {
+            "code": "600001.SH", "name": "ST示例", "is_st": 0,
+            "volume": 1_000_000.0,
+            "open": 10.6, "high": 10.6, "low": 10.6, "close": 10.6,
+            "pre_close": 10.0, "list_date": 20150101,
+        }
+        self.assertTrue(_passes_hard_filters(
+            one_word, as_of_date=20240101, check_amount=False))
+        unknown_one_word = dict(one_word)
+        unknown_one_word.pop("is_st")
+        self.assertFalse(_passes_hard_filters(
+            unknown_one_word, as_of_date=20240101, check_amount=False))
+
+    def test_ai_selector_status_distinguishes_skip_and_failures(self) -> None:
+        pool = {
+            "candidates": [{
+                "alias": "S01", "code": "600001.SH", "name": "示例",
+                "sector": "银行", "slice_tag": "random-exploration",
+                "ret_5d": None, "ret_20d": None, "vol_ratio": None,
+                "dist_ema20_atr": None, "avg_amount_yi": 2.0,
+                "close_pos_20d": None,
+            }],
+            "market_regime": "震荡偏强",
+            "market_summary": {},
+            "industry_ranks": [],
+        }
+
+        with patch("sim.llm.chat") as chat:
+            res = AISelector().select(dict(pool, candidates=[]))
+        chat.assert_not_called()
+        self.assertEqual(res["status"], "no_candidates")
+        self.assertEqual(res["select"], "skip")
+
+        with patch("sim.llm.chat", side_effect=RuntimeError("boom")):
+            res = AISelector().select(pool)
+        self.assertEqual(res["status"], "llm_error")
+        self.assertIn("boom", res["error_detail"])
+
+        with patch("sim.llm.chat", return_value=("not json", {})):
+            res = AISelector().select(pool)
+        self.assertEqual(res["status"], "parse_error")
+        self.assertTrue(res["error_detail"])
+
+        with patch("sim.llm.chat",
+                   return_value=('{"select":"skip","thesis":"暂无可选"}', {})):
+            res = AISelector().select(pool)
+        self.assertEqual(res["status"], "model_skip")
+        self.assertEqual(res["select"], "skip")
+
+        with patch("sim.llm.chat",
+                   return_value=('{"select":"S01","thesis":"趋势健康"}', {})):
+            res = AISelector().select(pool)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["select"], "S01")
+
+        # P1-6: 只有字符串 "skip" 才是模型主动跳过；其余 select 非法一律
+        # parse_error，绝不能静默吞成 model_skip。
+        for bad_payload in ('{}', '{"select":null}', '{"select":123}',
+                            '{"select":"S99"}'):
+            with patch("sim.llm.chat", return_value=(bad_payload, {})):
+                res = AISelector().select(pool)
+            self.assertEqual(res["status"], "parse_error", bad_payload)
+            self.assertEqual(res["select"], "skip")
+            self.assertTrue(res["error_detail"], bad_payload)
+            self.assertIn("select", res["error_detail"], bad_payload)
+
+        with patch("sim.llm.chat",
+                   return_value=('{"select":" SKIP ","thesis":"暂无可选"}', {})):
+            res = AISelector().select(pool)
+        self.assertEqual(res["status"], "model_skip")
+        self.assertEqual(res["select"], "skip")
+
+        # An outbound audit failure is reported as audit_blocked, never as a
+        # model-initiated skip, and the diagnostic violations are preserved.
+        leaky = {
+            **pool,
+            "candidates": [dict(pool["candidates"][0], name="示例股份")],
+            "market_summary": {"备注": "示例股份"},
+        }
+        with patch("sim.llm.chat") as chat:
+            res = AISelector().select(leaky)
+        chat.assert_not_called()
+        self.assertEqual(res["status"], "audit_blocked")
+        self.assertTrue(res["audit_violations"])
+        self.assertTrue(res["prompt_audit"].get("blocked"))
+
+    def test_compressed_cards_remain_visible_to_earlier_cross_sections(self) -> None:
+        store = SelectionCardStore(self.tmp_dir / "causal_compress")
+        regime = "震荡偏强"
+        path = self.tmp_dir / "causal_compress" / f"{regime}.jsonl"
+        jan_drop = self._card(
+            "jan_drop", score=0.5, sector="银行",
+            as_of_date=20240105, end_trade_date=20240125,
+            date_20d=20240125,
+        )
+        jan_keep = self._card(
+            "jan_keep", score=4.0, sector="银行",
+            as_of_date=20240108, end_trade_date=20240125,
+            date_20d=20240125,
+        )
+        feb_card = self._card(
+            "feb_card", score=5.0, sector="银行",
+            as_of_date=20240201, end_trade_date=20240220,
+            date_20d=20240220,
+        )
+        self._write_cards(path, [jan_drop, jan_keep, feb_card])
+
+        # A March compression drops the lowest January card and archives it.
+        res = store.maybe_compress(
+            regime, as_of_date=20240331, trigger=3, keep=2)
+        self.assertTrue(res["compressed"])
+        self.assertEqual(res["dropped"], 1)
+        archive = self._read_cards(
+            path.parent / "compressed_out" / f"{regime}.jsonl")
+        self.assertEqual([c["card_id"] for c in archive], ["jan_drop"])
+        self.assertEqual(archive[0]["archived_at_as_of"], 20240331)
+
+        # Querying January must still see the card that March compressed away.
+        jan_ids = sorted(
+            c["card_id"] for c in store.pick_cards(
+                regime, 20240131, max_cards=10))
+        self.assertEqual(jan_ids, ["jan_drop", "jan_keep"])
+
+        # The February cross-section sees the archived January card too.
+        feb_ids = sorted(
+            c["card_id"] for c in store.pick_cards(
+                regime, 20240228, max_cards=10))
+        self.assertEqual(feb_ids, ["feb_card", "jan_drop", "jan_keep"])
+
+        # At/after the compression cutoff the archived card is correctly gone.
+        mar_ids = sorted(
+            c["card_id"] for c in store.pick_cards(
+                regime, 20240331, max_cards=10))
+        self.assertEqual(mar_ids, ["feb_card", "jan_keep"])
+
     def test_ai_selector_degrades_safely_on_llm_and_json_failures(self) -> None:
         pool = {
             "candidates": [{
