@@ -7,11 +7,15 @@ in AD_USERNAME, AD_PASSWORD, AD_HOST, AD_PORT.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import logging
 import math
+import numbers
 import os
 import random
+import sys
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -32,11 +36,56 @@ from .config import (
     CACHE_DB,
     INFO_CACHE_DIR,
     LIMIT_RATE_MAIN,
+    LIMIT_RATE_ST,
     MAIN_INDICES,
+    TZ_CN,
     is_mainboard,
 )
 
 _LOG = logging.getLogger(__name__)
+_LOGIN_LOCK = threading.Lock()
+
+
+class FactorDataUnavailable(RuntimeError):
+    """A requested code has no usable backward-adjustment factor series.
+
+    Writing bars without a valid factor would make the read-side forward-fill
+    reuse a stale factor on a new ex-dividend/ex-rights day, fabricating a fake
+    price crash.  Fail closed instead of silently storing NULL.
+    """
+
+
+@contextlib.contextmanager
+def _skip_trade_center_init(ad_mod: Any):
+    """Bypass AmazingData's trade_center HTTP token init during data-only login.
+
+    AmazingData>=1.1.x calls ``trade.init_cgst(username, password)`` unconditionally
+    inside ``ad.login()``. That hits ``onequantcp.chinastock.com.cn:9443/gid/sdk/api/get-token``
+    with a double-SHA256-hashed password (``tgid_common.init_cgst`` + ``GidHClient.get_key``)
+    and logs spurious ``UA401`` errors (exposing ``user-id`` and hashed ``app-key``) on
+    data-only tgw accounts, while ``BaseData`` / ``MarketData`` / ``InfoData`` never use
+    ``trade_center``.
+    """
+    login_fn = getattr(ad_mod, "login", None)
+    login_globals = getattr(login_fn, "__globals__", None)
+    trade_mod = login_globals.get("trade") if isinstance(login_globals, dict) else None
+    if trade_mod is None:
+        trade_mod = sys.modules.get("AmazingData.trade_center.trade")
+
+    orig_init_cgst = getattr(trade_mod, "init_cgst", None) if trade_mod is not None else None
+    if trade_mod is None or not callable(orig_init_cgst):
+        yield
+        return
+
+    with _LOGIN_LOCK:
+        def _noop_init_cgst(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        setattr(trade_mod, "init_cgst", _noop_init_cgst)
+        try:
+            yield
+        finally:
+            setattr(trade_mod, "init_cgst", orig_init_cgst)
 
 # Well-known liquid main-board anchors preferred when stratified pilot sampling runs
 _PREFERRED_PILOT_CODES: tuple[str, ...] = (
@@ -58,20 +107,76 @@ def _norm_local_path(path: Path | str) -> str:
 
 
 def _norm_date_int(val: Any) -> int | None:
-    if val is None or (isinstance(val, float) and math.isnan(val)):
+    """Normalize an AmazingData date field to a YYYYMMDD int.
+
+    Correctly distinguishes 8-digit ``YYYYMMDD`` integers from 10-digit epoch
+    seconds and 13-digit epoch milliseconds. Values such as ``None``/NaN/NaT or
+    impossible calendar dates return ``None`` (fail-closed).
+    """
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (datetime.datetime, pd.Timestamp)):
-        return val.year * 10000 + val.month * 100 + val.day
+        if pd.isna(val):
+            return None
+        ts = val
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(TZ_CN) if isinstance(ts, pd.Timestamp) else ts.astimezone(TZ_CN)
+        return ts.year * 10000 + ts.month * 100 + ts.day
     if isinstance(val, datetime.date):
         return val.year * 10000 + val.month * 100 + val.day
+
+    def _from_digits(digits: str) -> int | None:
+        if len(digits) == 8:
+            d = int(digits)
+            y, m, dd = d // 10000, (d // 100) % 100, d % 100
+            try:
+                datetime.date(y, m, dd)
+            except ValueError:
+                return None
+            return d
+        if len(digits) in (10, 13):
+            try:
+                raw = int(digits)
+            except ValueError:
+                return None
+            secs = raw / 1000.0 if len(digits) == 13 else float(raw)
+            try:
+                dt_obj = datetime.datetime.fromtimestamp(secs, tz=TZ_CN)
+            except (OverflowError, OSError, ValueError):
+                return None
+            return dt_obj.year * 10000 + dt_obj.month * 100 + dt_obj.day
+        return None
+
+    if isinstance(val, numbers.Integral):
+        return _from_digits(str(int(val)))
+    if isinstance(val, numbers.Real):
+        f = float(val)
+        if not math.isfinite(f) or f != int(f):
+            return None
+        return _from_digits(str(int(f)))
+
     s = str(val).strip()
     if not s or s.lower() in ("nan", "none", "nat"):
         return None
-    digits = "".join(ch for ch in s[:10] if ch.isdigit())
-    if len(digits) == 8:
-        return int(digits)
+    if s.isdigit():
+        normalized = _from_digits(s)
+        if normalized is not None or len(s) in (8, 10, 13):
+            return normalized
+    # Numeric floats rendered as strings, e.g. "1704153600.0".
+    try:
+        f = float(s)
+    except (TypeError, ValueError):
+        f = None
+    if f is not None and math.isfinite(f) and f == int(f):
+        normalized = _from_digits(str(int(f)))
+        if normalized is not None:
+            return normalized
     try:
         ts = pd.Timestamp(s)
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(TZ_CN)
         return ts.year * 10000 + ts.month * 100 + ts.day
     except Exception:
         return None
@@ -230,7 +335,8 @@ class GalaxyDataClient:
         port = int(os.environ["AD_PORT"])
 
         _LOG.info("Connecting to AmazingData service")
-        ad.login(username=username, password=password, host=host, port=port)
+        with _skip_trade_center_init(ad):
+            ad.login(username=username, password=password, host=host, port=port)
         self._ad = ad
         self._username = username
         self._base = ad.BaseData()
@@ -524,21 +630,44 @@ class GalaxyDataClient:
                             idx_dates = [_norm_date_int(x) for x in obj.index]
                             self._factor_cache[str(code)] = pd.Series(obj.iloc[:, 0].values, index=idx_dates)
             except Exception as exc:
-                _LOG.warning("get_backward_factor unavailable: %s", type(exc).__name__)
+                # 绝不能被吞掉：静默缺失因子会让 sync_daily_bars 用 1.0 覆盖旧因子。
+                _LOG.error(
+                    "get_backward_factor unavailable (%s); aborting factor sync",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                raise
 
         out: dict[str, dict[int, float]] = {}
+        blocked: list[str] = []
         for code in batch:
             s = self._factor_cache.get(code)
             if s is None or s.empty:
+                blocked.append(code)
                 continue
             mapping: dict[int, float] = {}
             for k, v in s.items():
                 if k is None:
                     continue
+                try:
+                    td = int(k)
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 fv = _safe_float(v, 0.0)
-                if fv > 0.0:
-                    mapping[int(k)] = fv
+                if fv > 0.0 and math.isfinite(fv):
+                    mapping[td] = fv
+            if not mapping:
+                # 空列 / 全 NaN / 全 <=0 同样无法证明复权因子有效，必须阻断。
+                blocked.append(code)
+                continue
             out[code] = mapping
+        if blocked:
+            msg = (
+                "get_backward_factor returned no non-empty positive finite factor "
+                "series for: " + ", ".join(blocked)
+            )
+            _LOG.error("%s; refusing to write daily bars without factors", msg)
+            raise FactorDataUnavailable(msg)
         return out
 
     def _get_status_for_batch(
@@ -595,10 +724,6 @@ class GalaxyDataClient:
     ) -> int:
         period_day = self._ad.constant.Period.day.value
         local_path = _norm_local_path(self.local_info_dir)
-        meta_df = cache.get_stock_meta()
-        name_map: dict[str, str] = {}
-        if isinstance(meta_df, pd.DataFrame) and not meta_df.empty:
-            name_map = dict(zip(meta_df["code"].astype(str), meta_df["name"].fillna("").astype(str)))
 
         total_rows = 0
         for i in range(0, len(codes), max(1, int(batch_size))):
@@ -609,17 +734,24 @@ class GalaxyDataClient:
                 end_date=int(end_date),
                 period=period_day,
             )
-            factor_maps = self._get_factors_for_batch(batch, local_path)
-            status_map = self._get_status_for_batch(batch, begin_date, end_date, local_path)
+            # 只对真正有 K 线的代码要求因子；无行情的代码本来就不会写库。
+            data_codes = [
+                code for code in batch
+                if not _extract_kline_df(kline_dict, code).empty
+            ]
+            if not data_codes:
+                continue
+            factor_maps = self._get_factors_for_batch(data_codes, local_path)
+            status_map = self._get_status_for_batch(data_codes, begin_date, end_date, local_path)
 
             records: list[dict] = []
-            for code in batch:
+            for code in data_codes:
                 df = _extract_kline_df(kline_dict, code)
-                if df.empty:
-                    continue
                 fmap = factor_maps.get(code, {})
+                if not fmap:
+                    raise FactorDataUnavailable(
+                        f"no valid backward factor series for {code}")
                 sorted_fdates = sorted(fmap.keys())
-                is_st_by_name = 1 if "ST" in name_map.get(code, "").upper() else 0
 
                 # Sort ascending by trade_date so pre_close fallback works cleanly
                 parsed_rows: list[tuple[int, dict]] = []
@@ -629,13 +761,19 @@ class GalaxyDataClient:
                         parsed_rows.append((td, r))
                 parsed_rows.sort(key=lambda x: x[0])
 
-                prev_close_val = 0.0
-                last_factor = 1.0
+                # 逐行前向填充因子；若某交易日之前没有任何有效因子，直接在
+                # 落库前阻断（绝不写 NULL 或伪造 1.0）。
+                last_factor: float | None = None
                 f_ptr = 0
                 for td, r in parsed_rows:
                     while f_ptr < len(sorted_fdates) and sorted_fdates[f_ptr] <= td:
                         last_factor = fmap[sorted_fdates[f_ptr]]
                         f_ptr += 1
+                    if last_factor is None:
+                        # 没有 <= 该交易日的有效因子时绝不写 NULL：读取端会前向
+                        # 填充旧因子，在新除权日制造假暴跌。整批阻断、不落库。
+                        raise FactorDataUnavailable(
+                            f"no valid adj_factor on or before {td} for {code}")
 
                     o = _safe_float(r.get("open"))
                     h = _safe_float(r.get("high"))
@@ -646,19 +784,24 @@ class GalaxyDataClient:
 
                     st_info = status_map.get((code, td))
                     if st_info:
-                        pre_close = st_info["pre_close"] if st_info["pre_close"] > 0 else prev_close_val
+                        # 历史状态缺 pre_close -> NULL，绝不回退上一根/当前名伪造。
+                        raw_pre_close = st_info["pre_close"]
+                        pre_close = raw_pre_close if raw_pre_close > 0 else None
                         is_st = st_info["is_st"]
                         is_susp = st_info["is_suspended"]
-                        hi_lim = st_info["high_limited"]
-                        lo_lim = st_info["low_limited"]
+                        hi_lim = st_info["high_limited"] if st_info["high_limited"] > 0 else None
+                        lo_lim = st_info["low_limited"] if st_info["low_limited"] > 0 else None
                     else:
-                        pre_close = prev_close_val if prev_close_val > 0 else o
-                        is_st = is_st_by_name
+                        # 历史状态整段缺失：不回退当前 stock_meta.name 判 ST，
+                        # 也不伪造过期 pre_close（缺值存 None）。is_st 同样写 None，
+                        # 让 upsert 的 COALESCE 保留历史真实 ST=1，绝不用 0 擦除。
+                        pre_close = None
+                        is_st = None
                         is_susp = 1 if vol <= 0.0 else 0
-                        hi_lim, lo_lim = 0.0, 0.0
+                        hi_lim, lo_lim = None, None
 
-                    if (hi_lim <= 0.0 or lo_lim <= 0.0) and pre_close > 0.0:
-                        lim_rate = 0.05 if is_st else LIMIT_RATE_MAIN
+                    if pre_close is not None and (hi_lim is None or lo_lim is None):
+                        lim_rate = LIMIT_RATE_ST if is_st else LIMIT_RATE_MAIN
                         hi_lim, lo_lim = calc_limits(pre_close, rate=lim_rate)
 
                     records.append(
@@ -679,8 +822,6 @@ class GalaxyDataClient:
                             "is_suspended": is_susp,
                         }
                     )
-                    if c > 0.0:
-                        prev_close_val = c
 
             total_rows += cache.upsert_daily_bars(records)
         return total_rows
@@ -711,7 +852,10 @@ class GalaxyDataClient:
         )
         df = _extract_kline_df(kline_dict, code)
         if df.empty:
-            return 0
+            raise RuntimeError(
+                f"no 60m bars returned for {code} "
+                f"({int(begin_date)}..{int(end_date)})"
+            )
         stamps = normalize_60m_timestamps(list(df["kline_time"].values))
         records: list[dict] = []
         for idx, (open_ts, close_ts, td, slot) in enumerate(stamps):
@@ -731,7 +875,14 @@ class GalaxyDataClient:
                     "amount": _safe_float(row.get("amount")),
                 }
             )
-        return cache.upsert_bars_60m(records)
+        written = cache.upsert_bars_60m(records)
+        # 拉取后复核：写入成功不代表每天 4 个规范时段齐全，残缺数据必须 fail-closed。
+        if not cache.has_60m_coverage(code, begin_date, end_date):
+            raise RuntimeError(
+                f"60m coverage still incomplete for {code} after sync "
+                f"({int(begin_date)}..{int(end_date)})"
+            )
+        return written
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -746,34 +897,38 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     t0 = time.monotonic()
-    with AShareCache(args.db) as cache, GalaxyDataClient() as client:
-        cal_n = client.sync_calendar(cache)
-        all_main = client.sync_universe_meta(cache)
-        idx_summary = client.sync_indices(cache, args.start, args.end, include_industries=True)
+    try:
+        with AShareCache(args.db) as cache, GalaxyDataClient() as client:
+            cal_n = client.sync_calendar(cache)
+            all_main = client.sync_universe_meta(cache)
+            idx_summary = client.sync_indices(cache, args.start, args.end, include_industries=True)
 
-        if args.mode == "pilot":
-            target_codes = client.select_pilot_codes(cache, n_target=args.n_pilot, seed=args.seed)
-        else:
-            target_codes = all_main
+            if args.mode == "pilot":
+                target_codes = client.select_pilot_codes(cache, n_target=args.n_pilot, seed=args.seed)
+            else:
+                target_codes = all_main
 
-        daily_n = client.sync_daily_bars(cache, target_codes, args.start, args.end)
-        bars_60m_n = 0
-        if args.with_60m:
-            for code in target_codes:
-                bars_60m_n += client.ensure_60m_bars(cache, code, args.start, args.end)
+            daily_n = client.sync_daily_bars(cache, target_codes, args.start, args.end)
+            bars_60m_n = 0
+            if args.with_60m:
+                for code in target_codes:
+                    bars_60m_n += client.ensure_60m_bars(cache, code, args.start, args.end)
 
-        st = cache.stats()
-        elapsed = time.monotonic() - t0
-        print(
-            f"Galaxy sync complete ({args.mode}): "
-            f"stocks={len(target_codes)}/{st['mainboard_count']}, "
-            f"industries={idx_summary['industry_indices']}, "
-            f"daily_rows={daily_n} (total={st['daily_rows']}), "
-            f"60m_rows={bars_60m_n} (total={st['bars_60m_rows']}), "
-            f"calendar={cal_n}, "
-            f"span={st['min_date']}..{st['max_date']}, "
-            f"elapsed={elapsed:.1f}s"
-        )
+            st = cache.stats()
+            elapsed = time.monotonic() - t0
+            print(
+                f"Galaxy sync complete ({args.mode}): "
+                f"stocks={len(target_codes)}/{st['mainboard_count']}, "
+                f"industries={idx_summary['industry_indices']}, "
+                f"daily_rows={daily_n} (total={st['daily_rows']}), "
+                f"60m_rows={bars_60m_n} (total={st['bars_60m_rows']}), "
+                f"calendar={cal_n}, "
+                f"span={st['min_date']}..{st['max_date']}, "
+                f"elapsed={elapsed:.1f}s"
+            )
+    except Exception as exc:
+        _LOG.error("Galaxy sync failed: %s", type(exc).__name__, exc_info=True)
+        return 1
     return 0
 
 

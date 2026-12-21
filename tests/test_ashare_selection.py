@@ -34,11 +34,12 @@ from ashare.backtest import (
 from ashare.cache import AShareCache
 from ashare.calendar import calc_limits, daily_closed_before, date_hm_to_ts
 from ashare.anonymizer import EpisodeAnonymizer
-from ashare.selection_cards import SelectionCardStore
+from ashare.selection_cards import SelectionCardStore, _render_card_block, _safe_regime
 from ashare.config import SELECTION_REGIMES
 from ashare.selector import (
     AISelector,
     DummySelector,
+    _amount_to_yuan,
     _compute_row_metrics,
     _passes_hard_filters,
     build_candidate_pool,
@@ -640,6 +641,21 @@ class TestAShareSelectionAndEndToEnd(unittest.TestCase):
         ranked = [c for c in pool["candidates"] if c.get("sector_rank")]
         self.assertTrue(ranked)
         self.assertIn(f"#{int(ranked[0]['sector_rank'])}", prompt)
+
+    def test_sector_ret_is_already_percent_and_rendered_once(self):
+        # 生产端 sector_ret_20d 已是百分数：2.0 表示 +2.0%，不得再乘 100。
+        self.assertEqual(AP._fmt_sector_ret(2.0), "+2.0%")
+        self.assertEqual(AP._fmt_sector_ret(-1.25), "-1.2%")
+        for bad in (None, float("nan"), float("inf"), True, object()):
+            self.assertEqual(AP._fmt_sector_ret(bad), "-", msg=repr(bad))
+        ctx = AP.sector_context_text({"sector_ret_20d": 2.0})
+        self.assertIn("所属行业20日涨跌: +2.0%", ctx)
+        # 候选表里的板块排名收益同样只格式化一次。
+        _, usr = AP.build_select_prompt({}, [{
+            "alias": "S01", "sector": "银行", "sector_rank": 1,
+            "sector_ret_20d": 2.0,
+        }])
+        self.assertIn("#1(+2.0%)", usr)
 
     def test_ai_selector_strips_identifiers_and_parses_json(self):
         pool = build_candidate_pool(self.cache, self.as_of, random.Random(9), n_candidates=6)
@@ -1513,7 +1529,10 @@ class TestTrackBDesignRestoration(unittest.TestCase):
     def test_selection_card_source_filter_and_scale_safe_sorting(self) -> None:
         store = SelectionCardStore(self.tmp_dir / "sel_sort")
         regime = "震荡偏强"
-        excess = _round3_sel_card(card_id="excess_small", forward_eval={"excess_20d": 0.5, "date_20d": 20240205})
+        excess = _round3_sel_card(
+            card_id="excess_small", source="ai",
+            forward_eval={"excess_20d": 0.5, "date_20d": 20240205},
+        )
         netr = _round3_sel_card(
             card_id="netr_huge", net_R=100.0, source="ai",
             forward_eval={"date_20d": 20240205},
@@ -2081,6 +2100,593 @@ class TestLast2FailClosedMicroEdges(unittest.TestCase):
             )
         ]
         self.assertEqual(archived, ["netr_eight"])
+
+
+class TestSelectionContractClosure(unittest.TestCase):
+    """Coverage for the hardened selection-card and selector contract."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _card(
+        card_id: str,
+        *,
+        score: float = 1.0,
+        source: str | None = "ai",
+        split: str = "train",
+        date_20d: int = 20240205,
+        thesis: str = "趋势健康",
+        sector: str | None = None,
+        **extra,
+    ) -> dict:
+        card = {
+            "card_id": card_id,
+            "regime": "震荡偏强",
+            "as_of_date": 20240110,
+            "end_trade_date": 20240201,
+            "split": split,
+            "source": source,
+            "thesis": thesis,
+            "features": {
+                "sector": sector or f"板块{card_id}",
+                "avg_amount_yi": 2.0,
+            },
+            "forward_eval": {"excess_20d": score, "date_20d": date_20d},
+        }
+        card.update(extra)
+        return card
+
+    @staticmethod
+    def _write_cards(path: Path, cards: list[dict]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in cards) + "\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _read_cards(path: Path) -> list[dict]:
+        if not path.exists():
+            return []
+        return [
+            json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+
+    def test_render_card_block_outputs_slice_sector_rank_and_market(self) -> None:
+        card = self._card("render", score=0.0, sector="银行")
+        card["features"].update({
+            "slice_tag": "sector-leaders",
+            "sector_rank": 2,
+            "sector_total": 9,
+            "sector_ret_20d": 3.5,
+            "ret_5d": 1.25,
+        })
+        card["market_summary"] = {
+            "指数5日涨跌%": 1.5,
+            "指数20日涨跌%": 4.2,
+            "站上20日均线": "是",
+        }
+        text = _render_card_block(card, 1)
+        self.assertIn("中性", text)
+        self.assertNotIn("负向", text)
+        self.assertIn("切片=sector-leaders", text)
+        self.assertIn("板块排名: #2/9(+3.50%)", text)
+        self.assertIn(
+            "大盘: 5日=+1.50% 20日=+4.20% 站上EMA20=是", text,
+        )
+
+        # Top-level sector context is also rendered when features lacks it.
+        root_card = self._card("root", score=1.0)
+        root_card["sector_rank"] = 4
+        root_card["sector_total"] = 11
+        root_card["sector_ret_20d"] = 2.25
+        root_text = _render_card_block(root_card, 1)
+        self.assertIn("正向", root_text)
+        self.assertIn("板块排名: #4/11(+2.25%)", root_text)
+
+        # No result at all is neutral, never a fabricated loss.
+        no_result = self._card("no_result", score=0.0)
+        no_result["forward_eval"] = {}
+        no_result_text = _render_card_block(no_result, 1)
+        self.assertIn("中性", no_result_text)
+        self.assertNotIn("负向", no_result_text)
+
+    def test_render_card_block_is_defensive_for_non_dict_forward_eval(self) -> None:
+        card = self._card("bad_forward", score=1.0)
+        card["forward_eval"] = "not-a-dict"
+        card["excess_20d"] = 2.0
+        text = _render_card_block(card, 1)
+        self.assertIn("正向", text)
+        self.assertIn("20日超额+2.00%", text)
+
+        # A malformed forward_eval cannot prove maturity, so retrieval stays
+        # fail-closed instead of raising on the non-dict payload.
+        store = SelectionCardStore(self.tmp_dir / "bad_forward_store")
+        self.assertEqual(store.format_cards_text([card]), "")
+
+        bad_features = self._card("bad_features", score=1.0)
+        bad_features["features"] = "not-a-dict"
+        self.assertIn("正向", _render_card_block(bad_features, 1))
+
+    def test_safe_regime_logs_warning_and_falls_back(self) -> None:
+        with self.assertLogs("ashare.selection_cards", level="WARNING") as logs:
+            safe = _safe_regime("../../不存在")
+        self.assertEqual(safe, SELECTION_REGIMES[0])
+        self.assertTrue(
+            any("Unknown selection regime" in line for line in logs.output)
+        )
+
+    def test_save_card_explicit_params_and_sector_context_persistence(self) -> None:
+        store = SelectionCardStore(self.tmp_dir / "save_contract")
+        regime = "震荡偏强"
+        card = self._card("persist", score=0.0, sector="银行")
+        card["features"] = {"sector": "银行", "slice_tag": "ema20-pullback"}
+        card["sector_rank"] = 3
+        card["sector_total"] = 10
+        card["sector_ret_20d"] = 4.56
+        card["meta"] = {
+            "selection": {
+                "market_summary": {
+                    "ret_5d": 1.2,
+                    "ret_20d": 4.2,
+                    "above_ema20": "是",
+                },
+            },
+        }
+        saved = store.save_card(
+            card,
+            compress_as_of_date=20240301,
+            forbidden_codes=["600001.SH"],
+            forbidden_names=["示例"],
+        )
+        self.assertIsInstance(saved, dict)
+        loaded = store.load_cards(regime)
+        self.assertEqual(len(loaded), 1)
+        rec = loaded[0]
+        self.assertEqual(rec["available_at"], 20240205)
+        self.assertEqual(rec["features"]["sector_rank"], 3)
+        self.assertEqual(rec["features"]["sector_total"], 10)
+        self.assertEqual(rec["features"]["sector_ret_20d"], 4.56)
+        self.assertEqual(rec["market_summary"]["ret_5d"], 1.2)
+
+        text = store.format_cards_text(loaded)
+        self.assertIn("切片=ema20-pullback", text)
+        self.assertIn("板块排名: #3/10(+4.56%)", text)
+        self.assertIn(
+            "大盘: 5日=+1.20% 20日=+4.20% 站上EMA20=是", text,
+        )
+
+        # Explicit forbidden names / codes are enforced by save_card itself.
+        bad_name = self._card("bad_name", thesis="参考 示例 股份 的走势")
+        self.assertFalse(store.save_card(bad_name, forbidden_names=["示例"]))
+        bad_code = self._card("bad_code", thesis="参考 600001.SH 的走势")
+        self.assertFalse(store.save_card(bad_code, forbidden_codes=["600001.SH"]))
+
+        # save_card explicitly plumbs the compression cutoff and blacklists.
+        plumb_store = SelectionCardStore(self.tmp_dir / "save_plumb")
+        with patch.object(
+            SelectionCardStore, "maybe_compress", return_value={"compressed": False},
+        ) as compress:
+            plumbed = plumb_store.save_card(
+                self._card("plumb"),
+                compress_as_of_date=20240301,
+                forbidden_codes=["111111"],
+                forbidden_names=["名字"],
+            )
+        self.assertIsInstance(plumbed, dict)
+        kwargs = compress.call_args.kwargs
+        self.assertEqual(kwargs["as_of_date"], 20240301)
+        self.assertEqual(kwargs["forbidden_codes"], ["111111"])
+        self.assertEqual(kwargs["forbidden_names"], ["名字"])
+
+    def test_maybe_compress_partitions_untouched_and_archives_by_source(self) -> None:
+        store = SelectionCardStore(self.tmp_dir / "compress_contract")
+        regime = "震荡偏强"
+        path = self.tmp_dir / "compress_contract" / f"{regime}.jsonl"
+        ai_cards = [
+            self._card(f"ai{i}", score=4.0 + i, sector=f"板块{i}")
+            for i in range(3)
+        ]
+        untouched = [
+            self._card("immature", score=5.0, date_20d=20240601),
+            self._card("nontrain", score=6.0, split="test"),
+            self._card("other_source", score=7.0, source="dummy"),
+            self._card("leak_code", score=8.0, thesis="参考 600001.SH 的走势"),
+            self._card("leak_name", score=9.0, thesis="参考 示例 股份 的走势"),
+        ]
+        self._write_cards(path, ai_cards + untouched)
+        with patch("ashare.selection_cards.os.fsync") as fsync:
+            res = store.maybe_compress(
+                regime,
+                as_of_date=20240301,
+                source_filter="ai",
+                forbidden_codes=["600001.SH"],
+                forbidden_names=["示例"],
+                trigger=3,
+                keep=1,
+            )
+        self.assertTrue(fsync.called)
+        self.assertTrue(res["compressed"])
+        self.assertEqual(res["as_of_date"], 20240301)
+        self.assertEqual(res["untouched"], len(untouched))
+        self.assertEqual(res["dropped"], 2)
+
+        active = {c["card_id"]: c for c in self._read_cards(path)}
+        for card in untouched:
+            self.assertEqual(active[card["card_id"]], card)
+        self.assertEqual(len(active), 1 + len(untouched))
+
+        archive_path = path.parent / "compressed_out" / f"{regime}.jsonl"
+        archived = self._read_cards(archive_path)
+        self.assertEqual(len(archived), 2)
+        archived_ids = {c["card_id"] for c in archived}
+        self.assertTrue(archived_ids <= {"ai0", "ai1", "ai2"})
+        for card in untouched:
+            self.assertNotIn(card["card_id"], archived_ids)
+
+        logs = self._read_cards(path.parent / "_compress_log.jsonl")
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["as_of_date"], 20240301)
+        self.assertEqual(logs[0]["untouched"], len(untouched))
+        self.assertEqual(logs[0]["source"], "ai")
+        self.assertEqual(logs[0]["regime"], regime)
+
+        # Rewriting the same cards and compressing again must not duplicate
+        # archive rows.
+        self._write_cards(path, ai_cards + untouched)
+        store.maybe_compress(
+            regime,
+            as_of_date=20240301,
+            source_filter="ai",
+            forbidden_codes=["600001.SH"],
+            forbidden_names=["示例"],
+            trigger=3,
+            keep=1,
+        )
+        self.assertEqual(len(self._read_cards(archive_path)), 2)
+
+        # An invalid explicit cutoff cannot prove maturity: fail closed.
+        before_invalid = self._read_cards(path)
+        invalid = store.maybe_compress(
+            regime, as_of_date=20240230, source_filter="ai", trigger=1, keep=0,
+        )
+        self.assertFalse(invalid["compressed"])
+        self.assertEqual(invalid["untouched"], len(before_invalid))
+        self.assertEqual(self._read_cards(path), before_invalid)
+
+        # Re-saving an archived card must not resurrect it in the active file.
+        archived_card = self._read_cards(archive_path)[0]
+        self.assertIsInstance(
+            store.save_card(archived_card, compress_as_of_date=20240301), dict,
+        )
+        self.assertNotIn(
+            archived_card["card_id"],
+            {c["card_id"] for c in self._read_cards(path)},
+        )
+        self.assertEqual(len(self._read_cards(archive_path)), 2)
+
+        loaded_ids = {c["card_id"] for c in store.load_cards(regime)}
+        all_loaded_ids = {c["card_id"] for c in store.load_cards()}
+        self.assertNotIn(archived_card["card_id"], loaded_ids)
+        self.assertNotIn(archived_card["card_id"], all_loaded_ids)
+
+        stats = store.stats()
+        self.assertIn("matured_train", stats)
+        self.assertEqual(stats["total"], len(store.load_cards()))
+        self.assertEqual(stats["matured_train"], 5)
+
+        # ``keep`` already covering the whole side is a true no-op.
+        noop_store = SelectionCardStore(self.tmp_dir / "compress_noop")
+        noop_path = self.tmp_dir / "compress_noop" / f"{regime}.jsonl"
+        self._write_cards(noop_path, [
+            self._card("noop0"), self._card("noop1"),
+        ])
+        noop = noop_store.maybe_compress(regime, trigger=2, keep=5)
+        self.assertFalse(noop["compressed"])
+        self.assertEqual(noop["dropped"], 0)
+        self.assertEqual(noop["kept"], 2)
+        self.assertFalse(
+            (noop_path.parent / "compressed_out" / f"{regime}.jsonl").exists()
+        )
+        self.assertFalse(
+            (noop_path.parent / "_compress_log.jsonl").exists()
+        )
+
+    def test_pick_cards_three_state_source_isolation(self) -> None:
+        store = SelectionCardStore(self.tmp_dir / "pick_contract")
+        regime = "震荡偏强"
+        cards = [
+            self._card("ai", source="ai"),
+            self._card("dummy", source="dummy"),
+            self._card("legacy", source=None),
+            self._card("meta_ai", source=None),
+        ]
+        cards[-1]["meta"] = {"source": "ai"}
+        self._write_cards(
+            self.tmp_dir / "pick_contract" / f"{regime}.jsonl", cards,
+        )
+
+        def picked(**kwargs) -> set[str]:
+            return {
+                c["card_id"]
+                for c in store.pick_cards(
+                    regime, 20240301, max_cards=10, **kwargs,
+                )
+            }
+
+        self.assertEqual(picked(source_filter="ai"), {"ai", "meta_ai"})
+        self.assertEqual(
+            picked(source_filter=" AI "), {"ai", "meta_ai"},
+        )
+        self.assertEqual(
+            picked(source_filter="ai", allow_legacy=True),
+            {"ai", "meta_ai", "legacy"},
+        )
+        self.assertEqual(picked(source_filter="dummy"), {"dummy"})
+        self.assertEqual(
+            picked(source_filter="dummy", allow_legacy=True),
+            {"dummy", "legacy"},
+        )
+        self.assertEqual(
+            picked(), {"ai", "dummy", "legacy", "meta_ai"},
+        )
+
+    def test_check_list_days_fail_closed_on_missing_zero_none_and_future(self) -> None:
+        base = {
+            "code": "600001.SH", "name": "示例", "volume": 1_000_000.0,
+            "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+            "pre_close": 10.0, "list_date": 20150101,
+        }
+        self.assertTrue(
+            _passes_hard_filters(base, as_of_date=20240101, check_amount=False)
+        )
+        for value in (None, 0, 20250101):
+            row = dict(base, list_date=value)
+            self.assertFalse(
+                _passes_hard_filters(
+                    row, as_of_date=20240101, check_amount=False,
+                ),
+                msg=f"list_date={value!r} must fail closed",
+            )
+
+        missing = dict(base)
+        missing.pop("list_date")
+        self.assertFalse(
+            _passes_hard_filters(
+                missing, as_of_date=20240101, check_amount=False,
+            )
+        )
+        self.assertFalse(
+            _passes_hard_filters(
+                dict(base, list_days=0), as_of_date=20240101,
+                check_amount=False,
+            )
+        )
+        # A contradictory future list_date wins over a stored day count.
+        self.assertFalse(
+            _passes_hard_filters(
+                dict(base, list_date=20250101, list_days=500),
+                as_of_date=20240101, check_amount=False,
+            )
+        )
+        self.assertTrue(
+            _passes_hard_filters(
+                missing, as_of_date=20240101, check_amount=False,
+                check_list_days=False,
+            )
+        )
+        # 第三档兜底只放宽上市天数，绝不能跳过未来 list_date 的拒绝检查。
+        self.assertFalse(
+            _passes_hard_filters(
+                dict(base, list_date=20250101, list_days=500),
+                as_of_date=20240101, check_amount=False,
+                check_list_days=False,
+            )
+        )
+        self.assertFalse(
+            _passes_hard_filters(
+                dict(base, list_date=20250101),
+                as_of_date=20240101, check_amount=False,
+                check_list_days=False,
+            )
+        )
+
+    def test_limit_up_zero_falls_back_to_one_word_ohlc_and_pre_close(self) -> None:
+        base = {
+            "code": "600001.SH", "name": "示例", "volume": 1_000_000.0,
+            "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+            "pre_close": 10.0,
+        }
+
+        def passes(**overrides) -> bool:
+            row = dict(base)
+            row.update(overrides)
+            return _passes_hard_filters(
+                row, check_amount=False, check_list_days=False,
+            )
+
+        self.assertTrue(passes())
+        self.assertFalse(passes(
+            open=11.0, high=11.0, low=11.0, close=11.0,
+            pre_close=10.0, limit_up=0, high_limited=0,
+        ))
+        self.assertFalse(passes(
+            open=11.0, high=11.0, low=11.0, close=11.0,
+            pre_close=10.0, limit_up=0, high_limited=11.0,
+        ))
+        self.assertTrue(passes(
+            open=10.5, high=10.5, low=10.5, close=10.5,
+            pre_close=10.0, limit_up=0, high_limited=0,
+        ))
+        # Limit-down one-word boards remain tradable.
+        self.assertTrue(passes(
+            open=9.0, high=9.0, low=9.0, close=9.0,
+            pre_close=10.0, limit_up=0, high_limited=0,
+        ))
+
+        pct_row = dict(base, open=11.0, high=11.0, low=11.0, close=11.0,
+                       limit_up=0, high_limited=0, pct_chg=10.0)
+        pct_row.pop("pre_close")
+        self.assertFalse(_passes_hard_filters(
+            pct_row, check_amount=False, check_list_days=False,
+        ))
+        fraction_row = dict(pct_row, pct_chg=0.10)
+        self.assertFalse(_passes_hard_filters(
+            fraction_row, check_amount=False, check_list_days=False,
+        ))
+
+        # 平价一字板且 limit_up/high_limited/pre_close/pct_chg 全缺失：
+        # 无法证明不是一字涨停 -> fail-closed。
+        no_proof = dict(
+            base, open=10.5, high=10.5, low=10.5, close=10.5,
+            limit_up=0, high_limited=0,
+        )
+        no_proof.pop("pre_close")
+        self.assertFalse(_passes_hard_filters(
+            no_proof, check_amount=False, check_list_days=False,
+        ))
+        # 只要有一个可证明字段（涨跌停价/昨收/涨幅）即可放行。
+        self.assertTrue(_passes_hard_filters(
+            dict(no_proof, high_limited=11.0),
+            check_amount=False, check_list_days=False,
+        ))
+        self.assertTrue(_passes_hard_filters(
+            dict(no_proof, pct_chg=0.01),
+            check_amount=False, check_list_days=False,
+        ))
+
+    def test_avg_amount_normalized_to_yuan_and_missing_momentum_stays_none(self) -> None:
+        self.assertEqual(_amount_to_yuan(22000), 2.2e8)
+        self.assertEqual(_amount_to_yuan(2.2e8), 2.2e8)
+        self.assertAlmostEqual(_amount_to_yuan(2.2), 2.2e8, places=2)
+        self.assertIsNone(_amount_to_yuan(0))
+        self.assertIsNone(_amount_to_yuan(float("inf")))
+
+        metrics = _compute_row_metrics({
+            "code": "600001.SH", "name": "示例", "avg_amount_20d": 22000,
+        })
+        self.assertAlmostEqual(metrics["avg_amount_yi"], 2.2, places=6)
+        self.assertAlmostEqual(metrics["raw_avg_amount"], 2.2e8, places=2)
+        legacy_yi = _compute_row_metrics({
+            "code": "600001.SH", "name": "示例", "avg_amount_20d": 2.2,
+        })
+        self.assertAlmostEqual(legacy_yi["avg_amount_yi"], 2.2, places=6)
+        for key in ("ret_5d", "ret_20d", "vol_ratio", "dist_ema20_atr",
+                    "close_pos_20d"):
+            self.assertIsNone(metrics[key])
+
+        cand = dict(metrics, alias="S01", slice_tag="random-exploration")
+        picked = DummySelector().select({
+            "candidates": [cand], "market_regime": "震荡偏强",
+        })
+        self.assertEqual(picked["select"], "S01")
+        self.assertIn("20日动量-", picked["thesis"])
+
+        base = {
+            "code": "600001.SH", "name": "示例", "volume": 1_000_000.0,
+            "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+            "pre_close": 10.0, "list_date": 20150101,
+        }
+        self.assertTrue(_passes_hard_filters(
+            dict(base, avg_amount_20d=22000), as_of_date=20240101,
+        ))
+        self.assertFalse(_passes_hard_filters(
+            dict(base, avg_amount_20d=14999), as_of_date=20240101,
+        ))
+        self.assertTrue(_passes_hard_filters(
+            dict(base, avg_amount_20d=2.2e8), as_of_date=20240101,
+        ))
+
+    def test_top_sectors_reads_industry_name_key(self) -> None:
+        class _FakeCache:
+            def get_index_window(self, code, as_of, window):
+                return pd.DataFrame({
+                    "close": [10.0 + i * 0.1 for i in range(30)],
+                    "ema20": [9.5] * 30,
+                })
+
+            def get_industry_ranks(self, as_of, lookback=20):
+                # Only ``industry_name`` is present; prepatch top_sectors
+                # ignored this key and lost the sector-leaders filter.
+                return [
+                    {"industry_name": "银行", "ret_20d": 0.02},
+                    {"industry_name": "医药", "ret_20d": 0.05},
+                    {"industry_name": "煤炭", "ret_20d": 0.03},
+                    {"industry_name": "电子", "ret_20d": 0.20},
+                ]
+
+            def get_stock_daily_window(self, code, as_of, window):
+                return None
+
+            def get_cross_section(self, as_of):
+                data = [
+                    ("600001.SH", "银行股", "银行", 1.0),
+                    ("600002.SH", "医药股", "医药", 5.0),
+                    ("600003.SH", "煤炭股", "煤炭", 3.0),
+                    ("600004.SH", "电子股", "电子", 20.0),
+                ]
+                return pd.DataFrame([
+                    {
+                        "code": code, "name": name, "industry_name": sector,
+                        "ret_5d": 1.0, "ret_20d": ret_20d,
+                        "vol_ratio": 1.0, "dist_ema20_atr": 0.0,
+                        "close_pos_20d": 0.5, "avg_amount_20d": 2.2e8,
+                        "list_date": 20150101, "volume": 1_000_000.0,
+                        "open": 10.0, "high": 10.2, "low": 9.9,
+                        "close": 10.1, "pre_close": 10.0,
+                    }
+                    for code, name, sector, ret_20d in data
+                ])
+
+        pool = build_candidate_pool(
+            _FakeCache(), 20240101, random.Random(1), n_candidates=1,
+        )
+        self.assertEqual(len(pool["candidates"]), 1)
+        chosen = pool["candidates"][0]
+        # Electron has the highest 20d return but sits outside the top three
+        # industries; sector-leaders must still respect the top-sector set.
+        self.assertEqual(chosen["sector"], "医药")
+        self.assertEqual(chosen["slice_tag"], "sector-leaders")
+        self.assertEqual(chosen["sector_rank"], 2)
+
+    def test_ai_selector_degrades_safely_on_llm_and_json_failures(self) -> None:
+        pool = {
+            "candidates": [{
+                "alias": "S01", "code": "600001.SH", "name": "示例",
+                "sector": "银行", "slice_tag": "random-exploration",
+                "ret_5d": None, "ret_20d": None, "vol_ratio": None,
+                "dist_ema20_atr": None, "avg_amount_yi": 2.0,
+                "close_pos_20d": None,
+            }],
+            "market_regime": "震荡偏强",
+            "market_summary": {},
+            "industry_ranks": [],
+        }
+        with patch("sim.llm.chat", side_effect=RuntimeError("boom")):
+            res = AISelector().select(pool)
+        self.assertEqual(res["select"], "skip")
+        self.assertIn("安全跳过", res["thesis"])
+        self.assertTrue(res["prompt_audit"]["ok"])
+        self.assertEqual(res["usage"]["calls"], 0)
+        self.assertEqual(res["trace"]["error"], "boom")
+
+        with patch("sim.llm.chat", return_value=("not json", {})):
+            res = AISelector().select(pool)
+        self.assertEqual(res["select"], "skip")
+        self.assertIn("安全跳过", res["thesis"])
+        self.assertEqual(res["trace"]["raw_output"], "not json")
+
+        with patch("sim.llm.chat", return_value=("{}", {})), \
+                patch("sim.llm.extract_json", return_value=[]):
+            res = AISelector().select(pool)
+        self.assertEqual(res["select"], "skip")
+        self.assertIn("object", res["trace"]["error"])
 
 
 if __name__ == "__main__":

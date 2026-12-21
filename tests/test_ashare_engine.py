@@ -23,6 +23,7 @@ from sim.engine import (
     _apply_decision,
     _bar_record,
     _do_half_tp1,
+    _rezone,
     run_episode,
 )
 from ashare import prompts as AP
@@ -192,6 +193,64 @@ class TestAShareRulesAndEngine(unittest.TestCase):
                     "limit_up": 11.0, "volume": 5000, "trade_date": 20240103}
         over_order = Order("stop", "buy", entry=11.05, sl=10.0, tp1=12.5, tp2=13.0)
         self.assertIsNone(rules.fill_price(over_order, bar_norm))
+
+    def test_flat_bar_without_limit_up_or_pre_close_fails_closed(self):
+        rules = AShareRules()
+        order = Order("stop", "buy", entry=10.5, sl=10.0, tp1=11.0, tp2=12.0)
+        # 平价一字板 + 无涨停价 + 无昨收：无法证明不是一字涨停 -> 禁止买入。
+        flat_unknown = {
+            "open": 10.5, "high": 10.5, "low": 10.5, "close": 10.5,
+            "volume": 1000, "trade_date": 20240103,
+        }
+        blocked, reason = rules.is_buy_blocked(order, flat_unknown)
+        self.assertTrue(blocked)
+        self.assertIn("无法证明", reason)
+        self.assertIsNone(rules.fill_price(order, flat_unknown))
+        # 有昨收可证明不是涨停（+5%）时不能误伤正常平价成交。
+        self.assertFalse(rules.is_buy_blocked(
+            order, dict(flat_unknown, pre_close=10.0))[0])
+        # 非平价合成 bar 不受影响。
+        self.assertFalse(rules.is_buy_blocked(order, {
+            "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.2,
+            "volume": 1000, "trade_date": 20240103,
+        })[0])
+
+    def test_flat_bar_near_limit_up_with_pre_close_is_blocked(self):
+        rules = AShareRules()
+        order = Order("stop", "buy", entry=10.5, sl=10.0, tp1=11.0, tp2=12.0)
+        # 平价一字板 + 有昨收：收盘已接近 10% 涨停 -> 仍买不进。
+        limit_board = {
+            "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0,
+            "pre_close": 10.0, "volume": 1000, "trade_date": 20240103,
+        }
+        blocked, reason = rules.is_buy_blocked(order, limit_board)
+        self.assertTrue(blocked)
+        self.assertIn("疑似一字涨停", reason)
+        self.assertIsNone(rules.fill_price(order, limit_board))
+        # 平价但仅上涨 1%：可证明不是一字涨停，正常放行。
+        normal_flat = {
+            "open": 10.1, "high": 10.1, "low": 10.1, "close": 10.1,
+            "pre_close": 10.0, "volume": 1000, "trade_date": 20240103,
+        }
+        self.assertFalse(rules.is_buy_blocked(order, normal_flat)[0])
+
+    def test_enforce_negative_stop_is_rejected_without_order(self):
+        # entry=100, sl=97, tp1=300 -> enforce 为锁 1.5 盈亏比会把 sl 拉到 -33.33。
+        dec = BarDecision("place_stop", "buy", 100.0, 97.0, 300.0, 320.0)
+        st = EpisodeState()
+        bar = {
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+            "volume": 1000, "trade_date": 20240103, "pre_close": 100.0,
+        }
+        _apply_decision(dec, st, market_rules=AShareRules(), current_bar=bar)
+        self.assertIsNone(st.pending)
+        self.assertIn("止损", dec.reason)
+        # validate_unscaled_decision 同样拒绝负止损（反算后复验）。
+        from ashare.anonymizer import validate_unscaled_decision
+        bad = BarDecision("place_stop", "buy", 100.0, -33.33, 300.0, 320.0)
+        ok, why = validate_unscaled_decision(bad)
+        self.assertFalse(ok)
+        self.assertIn("止损", why)
 
     def test_one_word_limit_down_defers_stop_loss_and_timeout(self):
         C.MAX_BARS = 3
@@ -670,6 +729,77 @@ class TestAShareRulesAndEngine(unittest.TestCase):
         df2 = df.copy()
         df2.loc[5, "trade_date"] = float("nan")
         self.assertEqual(L.compute_labels(ep2, df2), {})
+
+    def test_labels_bad_ohlc_none_and_object_bars_are_skipped(self):
+        rows = _warmup_rows(5, 10.0, 20240102) + [
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0},
+            {"open": 10.0, "high": 10.3, "low": 9.8, "close": 10.1},
+            {"open": 10.1, "high": 10.3, "low": 9.9, "close": 10.0},
+            {"open": 10.1, "high": 10.4, "low": 9.9, "close": 10.1},
+            {"open": 10.2, "high": 11.5, "low": 10.1, "close": 10.3},
+        ]
+        df = _make_df(rows)
+        # 对象列才能保留 None/object 本身；若用 float 列会被 pandas 静默转成 NaN。
+        for col in ("open", "high", "low", "close"):
+            df[col] = df[col].astype(object)
+        df.loc[7, "high"] = None
+        df.loc[8, "open"] = object()
+        df.loc[9, "close"] = None
+
+        ep = {
+            "start_index": 5,
+            "steps": [
+                {"bar_index": 5, "decision": {"action": "place_stop", "side": "buy",
+                                              "entry": 10.0, "sl": 9.0,
+                                              "tp1": 11.2, "tp2": 12.0}},
+                {"bar_index": 5, "decision": {"action": "filled"},
+                 "extra": {"filled_at": 10.0},
+                 "position": {"side": "buy", "entry": 10.0, "sl": 9.0,
+                              "tp1": 11.2, "tp2": 12.0,
+                              "initial_risk": 1.0}},
+            ],
+        }
+        # 坏 bar 必须被跳过而不是抛 TypeError；idx9 close=None 同样整根丢弃，
+        # 障碍判断回看最后一个 OHLC 全部有效的 idx6（close=10.1）。
+        lab = L.compute_labels(ep, df)
+        self.assertIn("tb_label", lab)
+        self.assertEqual(lab["tb_label"], "time")
+        self.assertAlmostEqual(lab["hold_to_time_R"], 0.1, places=3)
+
+    def test_labels_zero_price_bar_does_not_poison_mae(self):
+        rows = _warmup_rows(5, 10.0, 20240102) + [
+            # idx 5: 入场棒
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0,
+             "trade_date": 20240103},
+            # idx 6: 入场后的坏 bar（OHLC=0），不得把 mae_R 算成 -10R。
+            {"open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0,
+             "trade_date": 20240104},
+            # idx 7: 正常可执行 bar
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0,
+             "trade_date": 20240105},
+        ]
+        df = _make_df(rows)
+        ep = {
+            "start_index": 5,
+            "meta": {"ashare": True},
+            "steps": [
+                {"bar_index": 5, "decision": {"action": "place_stop", "side": "buy",
+                                              "entry": 10.0, "sl": 9.0,
+                                              "tp1": 11.2, "tp2": 12.0}},
+                {"bar_index": 5, "decision": {"action": "filled"},
+                 "extra": {"filled_at": 10.0},
+                 "position": {"side": "buy", "entry": 10.0, "sl": 9.0,
+                              "tp1": 11.2, "tp2": 12.0,
+                              "initial_risk": 1.0,
+                              "entry_trade_date": 20240103}},
+            ],
+        }
+        lab = L.compute_labels(ep, df)
+        self.assertTrue(lab)
+        self.assertGreater(lab["mae_R"], -10.0)
+        self.assertAlmostEqual(lab["mae_R"], -0.1, places=3)
+        self.assertAlmostEqual(lab["mfe_R"], 0.2, places=3)
+        self.assertAlmostEqual(lab["hold_to_time_R"], 0.0, places=3)
 
 
 class TestRound3RulesAndEngineFailClosed(unittest.TestCase):
@@ -1282,6 +1412,464 @@ class TestTrackADesignRestoration(unittest.TestCase):
                 card_provider=legacy_provider, prompt_builder=AP).decide(df, state)
         self.assertEqual(legacy_dec.action, "hold")
         self.assertEqual(len(legacy_seen), 1)
+
+
+class TestRound7EngineContracts(unittest.TestCase):
+    """Round-7: run_cfg plumbing, feed OHLC guard, rezone slicing, close-sell hook,
+    labels open-first scope / strict suspension flags / T+1 barrier extension."""
+
+    def setUp(self):
+        self._saved = {k: getattr(C, k) for k in (
+            "WARMUP_BARS", "CONTEXT_BARS", "MAX_BARS", "MIN_TP1_ATR",
+            "USE_TICK_FOR_SAME_BAR")}
+        C.WARMUP_BARS = 5
+        C.CONTEXT_BARS = 5
+        C.MAX_BARS = 10
+        C.MIN_TP1_ATR = 1.0
+        C.USE_TICK_FOR_SAME_BAR = False
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(C, k, v)
+
+    def _active_runner(self, rules=None):
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+            "t_round7", costs=AShareCosts(), market_rules=rules,
+        )
+        runner.plan = ZonePlan("震荡区间", 11.0, 9.0)
+        runner.atr = 1.0
+        runner.upper_band = (10.5, 12.0)
+        runner.lower_band = (8.5, 10.0)
+        runner.active = True
+        return runner
+
+    def test_run_cfg_overrides_defaults_and_is_forwarded(self):
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []), "t_run_cfg",
+            run_cfg={"warmup_bars": 3, "context_bars": 4, "max_bars": 2},
+        )
+        self.assertEqual(
+            (runner.warmup_bars, runner.context_bars, runner.max_bars), (3, 4, 2))
+
+        default_runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []), "t_run_cfg_default")
+        self.assertEqual(default_runner.max_bars, C.MAX_BARS)
+        self.assertEqual(default_runner.warmup_bars, C.WARMUP_BARS)
+        # 非 dict（None）不崩溃，全部回退到全局配置。
+        none_runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []), "t_run_cfg_none",
+            run_cfg=None)
+        self.assertEqual(none_runner.max_bars, C.MAX_BARS)
+
+        # run_episode 必须把 run_cfg 传进 runner：max_bars=1 时首根即超时结束。
+        df = _make_df(_warmup_rows(8, 10.0, 20240102))
+        ep = run_episode(
+            df, _ScriptedDecider(ZonePlan("震荡区间", 11.0, 9.0), []),
+            "t_run_cfg_ep", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), run_cfg={"max_bars": 1, "warmup_bars": 2},
+        )
+        self.assertEqual(ep.outcome, "未成交超时")
+
+    def test_feed_bad_ohlc_is_fail_closed_and_recorded(self):
+        runner = self._active_runner()
+        df = _make_df(_warmup_rows(8, 10.0, 20240102))
+        df["close"] = df["close"].astype(object)
+
+        for j, bad in enumerate(("bad", float("nan"), 0.0, None)):
+            with self.subTest(bad=bad):
+                df.loc[7, "close"] = bad
+                self.assertFalse(runner.feed(df, 7))
+                self.assertEqual(runner._bars, [])
+        self.assertEqual(len(runner._invalid_bar_events), 4)
+        self.assertEqual(
+            [e["bar_index"] for e in runner._invalid_bar_events], [7, 7, 7, 7])
+        self.assertTrue(all("close" in e["reason"] for e in runner._invalid_bar_events))
+
+    def test_rezone_slice_is_gated_by_market_rules(self):
+        class _CaptureDecider:
+            def __init__(self):
+                self.windows: list[tuple[int, int]] = []
+
+            def plan(self, warmup):
+                self.windows.append((
+                    len(warmup), int(warmup["time"].iloc[-1]),
+                ))
+                return ZonePlan("上涨通道", 12.0, 10.0)
+
+        df = _make_df(_warmup_rows(10, 10.0, 20240102))
+        # 原版 crypto/live（market_rules=None）：恢复迁移前切片 [j-window, j)，
+        # 不含触发棒 j。
+        legacy = self._active_runner(rules=None)
+        legacy.decider = _CaptureDecider()
+        legacy.ep = Episode("t_rezone_legacy", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        legacy._do_rezone(df, 3, int(df["time"].iloc[3]))
+        self.assertEqual(
+            legacy.decider.windows[-1],
+            (3, int(df["time"].iloc[2])),
+        )
+
+        # A 股（market_rules 非 None）：包含触发棒 j。
+        ashare = self._active_runner(rules=AShareRules())
+        ashare.decider = _CaptureDecider()
+        ashare.ep = Episode("t_rezone_ashare", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        ashare._do_rezone(df, 3, int(df["time"].iloc[3]))
+        self.assertEqual(
+            ashare.decider.windows[-1],
+            (4, int(df["time"].iloc[3])),
+        )
+
+        # 模块级 _rezone 默认保持原版切片，显式 include_trigger 才含 j。
+        legacy_dec = _CaptureDecider()
+        _rezone(df, legacy_dec, 3, 1.0, warmup_bars=5)
+        self.assertEqual(legacy_dec.windows[-1], (3, int(df["time"].iloc[2])))
+        ashare_dec = _CaptureDecider()
+        _rezone(df, ashare_dec, 3, 1.0, warmup_bars=5, include_trigger=True)
+        self.assertEqual(ashare_dec.windows[-1], (4, int(df["time"].iloc[3])))
+
+    def test_do_rezone_passes_market_rules_trigger_flag(self):
+        captured: dict = {}
+
+        def fake_rezone(df, decider, j, prev_atr, *, warmup_bars=None,
+                        include_trigger=False):
+            captured["rows"] = len(df)
+            captured["last_time"] = int(df["time"].iloc[-1])
+            captured["j"] = j
+            captured["include_trigger"] = include_trigger
+            return (ZonePlan("上涨通道", 12.0, 10.0), (11.0, 13.0),
+                    (9.0, 11.0), 1.0)
+
+        runner = self._active_runner(rules=AShareRules())
+        runner.ep = Episode("t_rezone_slice", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        df = _make_df(_warmup_rows(10, 10.0, 20240102))
+        with patch("sim.engine._rezone", side_effect=fake_rezone):
+            runner._do_rezone(df, 6, int(df["time"].iloc[6]))
+        self.assertTrue(captured["include_trigger"])
+        self.assertEqual(captured["j"], 6)
+        self.assertEqual(runner.rezone_count, 1)
+
+        legacy = self._active_runner(rules=None)
+        legacy.ep = Episode("t_rezone_slice_legacy", 0, 0, "震荡区间", 11.0, 9.0, 1.0)
+        with patch("sim.engine._rezone", side_effect=fake_rezone):
+            legacy._do_rezone(df, 6, int(df["time"].iloc[6]))
+        self.assertFalse(captured["include_trigger"])
+
+    def test_apply_decision_without_trade_date_avoids_ashare_rules_import(self):
+        import builtins
+
+        seen: list[str] = []
+        real_import = builtins.__import__
+
+        def guarded(name, *args, **kwargs):
+            if (name == "sim.ashare_rules"
+                    or str(name).endswith(".ashare_rules")
+                    or name == "ashare_rules"):
+                seen.append(str(name))
+            return real_import(name, *args, **kwargs)
+
+        bar = {"time": 1700000000, "open": 10.0, "high": 10.5, "low": 9.8,
+               "close": 10.2, "volume": 1000}
+        dec = BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                          tp1=11.0, tp2=12.0)
+        state = EpisodeState()
+        with patch.object(builtins, "__import__", side_effect=guarded):
+            _apply_decision(dec, state, market_rules=None, current_bar=bar)
+        self.assertEqual(seen, [])
+        self.assertIsNotNone(state.pending)
+
+        # With a trade_date column the strict validator is required -> import happens.
+        seen.clear()
+        bar_td = dict(bar, trade_date=20240103)
+        dec2 = BarDecision("place_stop", side="buy", entry=10.0, sl=9.0,
+                           tp1=11.0, tp2=12.0)
+        state2 = EpisodeState()
+        with patch.object(builtins, "__import__", side_effect=guarded):
+            _apply_decision(dec2, state2, market_rules=None, current_bar=bar_td)
+        self.assertTrue(any(n.endswith("ashare_rules") for n in seen), seen)
+        self.assertIsNotNone(state2.pending)
+
+    def test_min_gap_fill_rr_is_validated(self):
+        for good in (0, 0.5, 1.25, "0.7"):
+            with self.subTest(good=good):
+                rules = AShareRules(min_gap_fill_rr=good)
+                self.assertAlmostEqual(rules.min_gap_fill_rr, float(good))
+        for bad in (-0.01, float("nan"), float("inf"), "abc", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    AShareRules(min_gap_fill_rr=bad)
+        from ashare.config import MIN_GAP_FILL_RR
+        self.assertEqual(AShareRules().min_gap_fill_rr, MIN_GAP_FILL_RR)
+
+    def test_is_close_sell_blocked_is_stricter_than_intraday_sell_check(self):
+        rules = AShareRules()
+        normal = {
+            "open": 10.0, "high": 10.5, "low": 9.5, "close": 9.6,
+            "low_limited": 9.5, "volume": 1000, "trade_date": 20240104,
+        }
+        self.assertFalse(rules.is_close_sell_blocked(normal)[0])
+
+        # Intraday band opened, but the close is pinned at limit-down -> cannot sell.
+        pinned = dict(normal, close=9.5)
+        self.assertFalse(rules.is_sell_blocked(pinned)[0])
+        self.assertTrue(rules.is_close_sell_blocked(pinned)[0])
+
+        self.assertTrue(rules.is_close_sell_blocked(dict(normal, close=float("nan")))[0])
+        self.assertTrue(rules.is_close_sell_blocked(dict(normal, is_suspended=1))[0])
+
+    def test_finish_data_end_uses_close_sell_blocked_hook(self):
+        rules = AShareRules()
+        bar = {
+            "time": 1, "open": 10.0, "high": 10.2, "low": 9.0, "close": 9.0,
+            "trade_date": 20240104, "volume": 1000,
+            "low_limited": 9.0, "limit_down": 9.0,
+        }
+        # 盘中曾打开（is_sell_blocked=False），但收盘价贴住跌停 -> 收盘仍不可卖。
+        self.assertFalse(rules.is_sell_blocked(bar)[0])
+        self.assertTrue(rules.is_close_sell_blocked(bar)[0])
+
+        runner = EpisodeRunner(
+            _ScriptedDecider(ZonePlan("震荡区间", 12, 9), []),
+            "t_close_blocked", costs=AShareCosts(), market_rules=rules,
+        )
+        runner.ep = Episode("t_close_blocked", 0, 0, "震荡区间", 12.0, 9.0, 1.0)
+        runner.state = EpisodeState(position=Position(
+            "buy", 10.0, 8.9, 11.2, 12.0, initial_risk=1.0,
+            entry_trade_date=20240103,
+        ))
+        runner._bars = [bar]
+        runner.finish_data_end()
+        self.assertTrue(runner.done)
+        self.assertEqual(runner.ep.outcome, "数据结束未平仓(不可卖)")
+        self.assertIsNone(runner.ep.net_R)
+        self.assertIsNone(runner.ep.gross_R)
+        self.assertIsNone(runner.ep.result_R)
+
+    def test_timeout_deferred_when_close_is_limit_down(self):
+        C.MAX_BARS = 3
+        rows = _warmup_rows(6, 10.0, 20240102) + [
+            # idx 6: touches lower band -> place buy stop @ 10.0
+            {"open": 9.9, "high": 9.95, "low": 9.6, "close": 9.9, "trade_date": 20240103},
+            # idx 7: fills @ 10.0
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "trade_date": 20240103},
+            # idx 8: next day hits MAX_BARS, but closes pinned at limit-down while
+            # the intraday high opened the band -> is_sell_blocked False,
+            # is_close_sell_blocked True -> timeout must be deferred.
+            {"open": 10.0, "high": 10.2, "low": 9.0, "close": 9.0,
+             "trade_date": 20240104, "low_limited": 9.0, "limit_down": 9.0},
+            # idx 9: tradable again -> timeout exits at the real close.
+            {"open": 9.4, "high": 9.6, "low": 9.3, "close": 9.5,
+             "trade_date": 20240105, "limit_down": 8.1},
+        ]
+        df = _make_df(rows)
+        dec = BarDecision("place_stop", side="buy", entry=10.0, sl=8.9,
+                          tp1=11.2, tp2=12.0)
+        ep = run_episode(
+            df, _ScriptedDecider(ZonePlan("震荡区间", 11.5, 9.0), [dec]),
+            "t_timeout_close_blocked", random.Random(1), train_only=False,
+            start_index=6, costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        self.assertEqual(ep.outcome, "超时平仓")
+        # 超时平仓不写 auto_exit step；用净值证明它一直顺延到 idx 9 的可成交收盘价 9.5，
+        # 而不是在 idx 8（收盘贴跌停）按 9.0 结算。
+        self.assertAlmostEqual(ep.gross_R, (9.5 - 10.0) / 1.1, places=6)
+        self.assertNotAlmostEqual(ep.gross_R, (9.0 - 10.0) / 1.1, places=3)
+
+    def _labels_ep(self, entry_trade_date: int = 20240103) -> dict:
+        return {
+            "start_index": 5,
+            "steps": [
+                {"bar_index": 5, "decision": {"action": "place_stop", "side": "buy",
+                                              "entry": 10.0, "sl": 9.0,
+                                              "tp1": 11.0, "tp2": 12.0}},
+                {"bar_index": 5, "decision": {"action": "filled"},
+                 "extra": {"filled_at": 10.0},
+                 "position": {"side": "buy", "entry": 10.0, "sl": 9.0,
+                              "tp1": 11.0, "tp2": 12.0, "initial_risk": 1.0,
+                              "entry_trade_date": entry_trade_date}},
+            ],
+        }
+
+    def test_labels_open_first_scope_is_ashare_only(self):
+        rows = _warmup_rows(5, 10.0, 20240102) + [
+            {"open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0,
+             "trade_date": 20240103},  # fill idx 5
+            # Open already above TP1 (11.0) while the low breaches SL (9.0).
+            {"open": 11.5, "high": 11.6, "low": 8.8, "close": 10.0,
+             "trade_date": 20240104},
+        ]
+        df = _make_df(rows)
+
+        ashare_ep = self._labels_ep()
+        ashare_ep["meta"] = {"ashare": True}
+        ashare_lab = L.compute_labels(ashare_ep, df)
+        # A 股 T+1：跳空开盘先判 -> TP1 已按开盘价兑现。
+        self.assertEqual(ashare_lab["tb_label"], "tp")
+        self.assertEqual(ashare_lab["tb_bar"], 1)
+
+        legacy_ep = self._labels_ep()
+        legacy_ep["meta"] = {}
+        legacy_lab = L.compute_labels(legacy_ep, df)
+        # 非 A 股路径保持迁移前行为：同根 TP/SL 并存按保守止损算。
+        self.assertEqual(legacy_lab["tb_label"], "sl")
+        self.assertEqual(legacy_lab["tb_bar"], 1)
+
+    def test_labels_suspension_string_flags_are_parsed_strictly(self):
+        base = {"open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                "volume": 1000}
+        for not_suspended in ("0", "0.0", "false", "False", "no", "", 0, False):
+            with self.subTest(flag=not_suspended):
+                self.assertFalse(L._bar_not_executable(dict(base, is_suspended=not_suspended)))
+        for suspended in ("1", "1.0", "true", "True", "yes", 1, True, "garbage"):
+            with self.subTest(flag=suspended):
+                self.assertTrue(L._bar_not_executable(dict(base, is_suspended=suspended)))
+        # NaN/缺失 -> 不可执行（fail-closed）。
+        self.assertFalse(L._bar_not_executable(dict(base, is_suspended=float("nan"))))
+        self.assertTrue(L._bar_not_executable(dict(base, is_suspended="nan")))
+
+    def test_labels_t1_allows_barrier_beyond_start_plus_max_bars(self):
+        C.MAX_BARS = 2
+        rows = _warmup_rows(5, 10.0, 20240102) + [
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+             "trade_date": 20240103},  # fill idx 5
+        ]
+        for i in range(6, 12):
+            rows.append({"open": 10.1, "high": 10.4, "low": 10.0, "close": 10.2,
+                         "trade_date": 20240104})
+        # idx 12: TP1 hit well beyond start_index(5) + MAX_BARS(2) == 7.
+        rows.append({"open": 10.2, "high": 11.3, "low": 10.1, "close": 11.0,
+                     "trade_date": 20240105})
+        for _ in range(3):
+            rows.append({"open": 11.0, "high": 11.1, "low": 10.9, "close": 11.0,
+                         "trade_date": 20240108})
+        df = _make_df(rows)
+        self.assertGreater(len(df), 12)
+
+        ashare_ep = self._labels_ep()
+        ashare_ep["meta"] = {"ashare": True}
+        lab = L.compute_labels(ashare_ep, df, max_bar_index=len(df) - 1)
+        # A 股 T+1 / 跌停顺延：时间障碍延伸到真实退场棒，而不是 start+MAX_BARS。
+        self.assertEqual(lab["end_bar"], len(df) - 1)
+        self.assertEqual(lab["tb_label"], "tp")
+        self.assertEqual(lab["tb_bar"], 12 - 5)
+
+        legacy_ep = self._labels_ep()
+        legacy_ep["meta"] = {}
+        legacy_lab = L.compute_labels(legacy_ep, df, max_bar_index=len(df) - 1)
+        # 原版路径必须继续被 start_index + MAX_BARS 截断。
+        self.assertEqual(legacy_lab["end_bar"], 5 + 2)
+        self.assertEqual(legacy_lab["tb_label"], "time")
+
+    def test_tp1_partial_event_emitted_without_blocking_same_bar_decision(self):
+        rows = _warmup_rows(6, 10.0, 20240102) + [
+            # idx 6: touches lower zone -> place buy stop @ 10.0, sl=9.0, tp1=11.2, tp2=12.5
+            {"open": 9.9, "high": 9.95, "low": 9.6, "close": 9.9, "trade_date": 20240103},
+            # idx 7: fills @ 10.0 (T+1 locked on 20240103)
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "trade_date": 20240103},
+            # idx 8: next day unlocked, hits TP1=11.2 (high 11.6 < TP2 12.5); AI modifies TP2 -> 13.0
+            {"open": 10.4, "high": 11.6, "low": 10.3, "close": 11.4, "trade_date": 20240104},
+            # idx 9: hits new TP2=13.0
+            {"open": 11.5, "high": 13.2, "low": 11.4, "close": 13.1, "trade_date": 20240105},
+        ]
+        df = _make_df(rows)
+        plan = ZonePlan("上涨通道", upper=11.5, lower=9.0)
+        buy_dec = BarDecision("place_stop", side="buy", entry=10.0, sl=9.0, tp1=11.2, tp2=12.5)
+        mod_dec = BarDecision("modify", tp2=13.0, reason="动能强延伸TP2")
+        ep = run_episode(
+            df, _ScriptedDecider(plan, [buy_dec, mod_dec]), "t_tp1_ev",
+            random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        self.assertEqual(ep.outcome, "止盈")
+        tp1_events = [s for s in ep.steps if s.get("event") == "tp1_partial"]
+        self.assertEqual(len(tp1_events), 1)
+        ev = tp1_events[0]
+        self.assertEqual(ev["bar_index"], 8)
+        self.assertAlmostEqual(ev["exit"], 11.2, places=6)
+        self.assertEqual(ev["closed_pct"], 50)
+        self.assertEqual(ev["remaining_pct"], 50)
+        self.assertFalse(ev["gap_fill"])
+        self.assertAlmostEqual(ev["realized_R"], 0.6, places=6)
+        # Same-bar AI modify decision must NOT be blocked by the tp1_partial event!
+        mods = [
+            s for s in ep.steps
+            if (s.get("decision") or {}).get("action") == "modify" and s.get("bar_index") == 8
+        ]
+        self.assertEqual(len(mods), 1)
+        self.assertTrue(mods[0]["extra"]["applied"])
+        self.assertAlmostEqual(mods[0]["position"]["tp2"], 13.0, places=6)
+        # Final gross_R = 0.5*(11.2-10)/1 + 0.5*(13.0-10)/1 = 0.6 + 1.5 = 2.1R
+        self.assertAlmostEqual(ep.gross_R, 2.1, places=6)
+
+    def test_tp1_partial_event_gap_fill_and_not_emitted_when_tp1_equals_tp2(self):
+        # 1) Gap-open above TP1 (< TP2) records gap_fill=True at open price
+        rows_gap = _warmup_rows(6, 10.0, 20240102) + [
+            {"open": 9.9, "high": 9.95, "low": 9.6, "close": 9.9, "trade_date": 20240103},
+            {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "trade_date": 20240103},
+            {"open": 11.8, "high": 12.1, "low": 11.5, "close": 11.9, "trade_date": 20240104},
+            {"open": 12.0, "high": 12.8, "low": 11.9, "close": 12.6, "trade_date": 20240105},
+        ]
+        ep_gap = run_episode(
+            _make_df(rows_gap),
+            _ScriptedDecider(ZonePlan("上涨通道", upper=11.5, lower=9.0),
+                             [BarDecision("place_stop", side="buy", entry=10.0, sl=9.0, tp1=11.2, tp2=12.5)]),
+            "t_tp1_gap", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        tp1_evs = [s for s in ep_gap.steps if s.get("event") == "tp1_partial"]
+        self.assertEqual(len(tp1_evs), 1)
+        self.assertTrue(tp1_evs[0]["gap_fill"])
+        self.assertAlmostEqual(tp1_evs[0]["exit"], 11.8, places=6)
+        self.assertAlmostEqual(tp1_evs[0]["realized_R"], 0.9, places=6)
+
+        # 2) TP1 == TP2 -> single-shot full exit, no tp1_partial event
+        ep_eq = run_episode(
+            _make_df(rows_gap),
+            _ScriptedDecider(ZonePlan("上涨通道", upper=11.5, lower=9.0),
+                             [BarDecision("place_stop", side="buy", entry=10.0, sl=9.0, tp1=11.2, tp2=11.2)]),
+            "t_tp1_eq", random.Random(1), train_only=False, start_index=6,
+            costs=AShareCosts(), market_rules=AShareRules(),
+        )
+        self.assertEqual([s for s in ep_eq.steps if s.get("event") == "tp1_partial"], [])
+
+    def test_anonymizer_scales_tp1_exit_px_and_prompt_shows_remaining_position_and_pnl(self):
+        from ashare.anonymizer import EpisodeAnonymizer, audit_no_leak
+        from ashare.prompts import format_ashare_state
+        from ashare.backtest import _norm_steps_for_card
+        from sim import cards as SCards
+
+        anon = EpisodeAnonymizer(
+            alias="S01", sector_name="通信", real_code="600001.SH", real_name="测试股",
+            anchor_close=25.0, anchor_trade_date=20240103,
+        )
+        pos = Position(
+            "buy", entry=25.0, sl=24.0, tp1=26.5, tp2=28.0,
+            half_closed=True, realized_R=0.75, initial_risk=1.0,
+            entry_trade_date=20240103, tp1_exit_px=26.75,
+        )
+        st = EpisodeState(position=pos, risk=1.0)
+        scaled = anon.scale_state(st)
+        self.assertAlmostEqual(scaled.position.entry, 100.0, places=6)
+        self.assertAlmostEqual(scaled.position.tp1_exit_px, 107.0, places=6)
+
+        bar_norm = {"open": 106.0, "high": 109.0, "low": 105.5, "close": 108.0, "trade_date": 20240104, "volume": 10000}
+        txt = format_ashare_state(scaled, current_trade_date=20240104, latest_bar=bar_norm, price_scale=anon.scale)
+        self.assertIn("剩余仓位: 50%", txt)
+        self.assertIn("107.00", txt)
+        self.assertIn("+0.75R", txt)
+        self.assertIn("合计约 +1.75R", txt)
+        self.assertIn("若打原止损总毛收益约 +0.25R", txt)
+        self.assertEqual(audit_no_leak(txt, forbidden_codes=["600001.SH"], forbidden_names=["测试股"]), [])
+
+        # Card _after_text normalizes tp1_partial exit price cleanly
+        raw_steps = [
+            {"bar_index": 6, "decision": {"action": "place_stop", "side": "buy", "entry": 25.0, "sl": 24.0, "tp1": 26.5, "tp2": 28.0}, "extra": {"applied": True}},
+            {"bar_index": 7, "decision": {"action": "filled"}, "extra": {"filled_at": 25.0}},
+            {"event": "tp1_partial", "bar_index": 8, "exit": 26.75, "tp1": 26.5, "tp2": 28.0, "sl": 24.0, "realized_R": 0.875, "reason": "raw 26.75"},
+        ]
+        norm_steps = _norm_steps_for_card(raw_steps, anon)
+        self.assertAlmostEqual(norm_steps[2]["exit"], 107.0, places=4)
+        after = SCards._after_text(norm_steps, 0, 6, {"labels": {}})
+        self.assertIn("第2根TP1平半仓@107.0", after)
 
 
 if __name__ == "__main__":

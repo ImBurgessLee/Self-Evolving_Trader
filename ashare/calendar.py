@@ -75,9 +75,19 @@ def ts_to_date_hm(ts: int) -> tuple[int, str]:
 
 def _extract_hm(dt_obj: Any) -> str:
     """Extract 'HH:MM' string from datetime, Timestamp, time, Unix int, or str."""
-    if isinstance(dt_obj, (datetime.datetime, pd.Timestamp)):
+    if isinstance(dt_obj, pd.Timestamp):
+        # 统一按 A 股时区解释：tz-aware 时间先转 TZ_CN，避免 UTC 09:30 被当成本地 09:30。
+        if dt_obj.tzinfo is not None:
+            dt_obj = dt_obj.tz_convert(TZ_CN)
+        return f"{dt_obj.hour:02d}:{dt_obj.minute:02d}"
+    if isinstance(dt_obj, datetime.datetime):
+        if dt_obj.tzinfo is not None:
+            dt_obj = dt_obj.astimezone(TZ_CN)
         return f"{dt_obj.hour:02d}:{dt_obj.minute:02d}"
     if isinstance(dt_obj, datetime.time):
+        if dt_obj.tzinfo is not None:
+            ref = datetime.datetime.combine(datetime.date.today(), dt_obj).astimezone(TZ_CN)
+            return f"{ref.hour:02d}:{ref.minute:02d}"
         return f"{dt_obj.hour:02d}:{dt_obj.minute:02d}"
     if isinstance(dt_obj, (int, float)) and not isinstance(dt_obj, bool):
         _, hm = ts_to_date_hm(int(dt_obj))
@@ -87,6 +97,8 @@ def _extract_hm(dt_obj: Any) -> str:
         if len(s) == 5 and s[2] == ":":
             return s
         ts = pd.Timestamp(s)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(TZ_CN)
         return f"{ts.hour:02d}:{ts.minute:02d}"
     raise TypeError(f"Unsupported datetime object: {type(dt_obj)!r}")
 
@@ -122,6 +134,10 @@ def bar_close_time(open_ts: int, tf: str = "60m") -> int:
     tf_norm = tf.lower().strip()
     if tf_norm in ("60m", "1h", "h1"):
         td, hm = ts_to_date_hm(ts_int)
+        # AmazingData 也可能以收盘时刻打戳（10:30/11:30/14:00/15:00）。
+        # 11:30 / 15:00 在开盘映射里不存在，必须显式识别为“这已经是收盘时间”。
+        if hm in ("11:30", "15:00"):
+            return ts_int
         close_hm = SLOT_CLOSE_MAP.get(hm)
         if close_hm is not None:
             return date_hm_to_ts(td, close_hm)

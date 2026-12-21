@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
+import uuid
 from datetime import date as _date
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,32 @@ from .config import (
 )
 
 _lock = threading.RLock()
+_logger = logging.getLogger(__name__)
+
+
+def _json_safe(obj: Any) -> Any:
+    """递归把 NaN/Inf 等非有限浮点转成 None，保证严格 JSON 可落盘。
+
+    选股卡里的 forward_eval / credit_R / features 在缺失或极端行情下可能
+    是 NaN/Inf；``allow_nan=False`` 会直接抛 ValueError，写卡/归档/压缩日志
+    就会中断。统一在序列化前清洗，字段结构保持不变。
+    """
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(v) for v in obj]
+    # numpy / Decimal 等标量：优先取 Python 原生值再清洗。
+    item = getattr(obj, "item", None)
+    if callable(item):
+        try:
+            return _json_safe(item())
+        except (TypeError, ValueError):
+            return obj
+    return obj
 
 
 def _date_to_int(val: Any) -> int | None:
@@ -52,6 +80,8 @@ def _date_to_int(val: Any) -> int | None:
 
 
 def _safe_regime(regime: str) -> str:
+    """Return a filesystem-safe, known regime; unknown values are logged."""
+    default = SELECTION_REGIMES[0] if SELECTION_REGIMES else "震荡轮动"
     if SELECTION_REGIMES and regime in SELECTION_REGIMES:
         return regime
     if regime:
@@ -59,7 +89,10 @@ def _safe_regime(regime: str) -> str:
         clean = "".join(ch for ch in str(regime) if ch.isalnum() or ch in ("_", "-", " "))
         if clean and clean in (SELECTION_REGIMES or ()):
             return clean
-    return SELECTION_REGIMES[0] if SELECTION_REGIMES else "震荡轮动"
+    _logger.warning(
+        "Unknown selection regime %r; falling back to %r", regime, default,
+    )
+    return default
 
 
 def _finite_number(val: Any) -> float | None:
@@ -73,6 +106,8 @@ def _finite_number(val: Any) -> float | None:
 
 
 def _forward_value(card: dict, key: str) -> float | None:
+    if not isinstance(card, dict):
+        return None
     ev = card.get("forward_eval") or {}
     if isinstance(ev, dict):
         val = _finite_number(ev.get(key))
@@ -191,10 +226,109 @@ def _has_unprovable_maturity(card: dict) -> bool:
     return False
 
 
+def _render_slice_tag(val: Any) -> str | None:
+    """Slice tags are *strings*, never numbers; render only whitelisted chars."""
+    if val is None or isinstance(val, bool):
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    clean = "".join(ch for ch in text if ch.isalnum() or ch in "-_ ")
+    clean = " ".join(clean.split())[:48].strip()
+    return clean or None
+
+
+def _int_or_none(val: Any) -> int | None:
+    f = _finite_number(val)
+    if f is None or f != int(f):
+        return None
+    return int(f)
+
+
+def _feature_or_top(card: dict, feats: dict, key: str) -> Any:
+    """Prefer a non-None ``features`` value, then fall back to the card root."""
+    val = feats.get(key)
+    if val is not None:
+        return val
+    return card.get(key)
+
+
+def _market_summary_bits(ms: Any) -> list[str]:
+    """Extract the minimum market context (5d/20d/EMA20) without any dates."""
+    if not isinstance(ms, dict):
+        return []
+
+    def _pick(*keys: str) -> float | None:
+        for key in keys:
+            if key in ms:
+                val = _finite_number(ms.get(key))
+                if val is not None:
+                    return val
+        return None
+
+    ret5 = _pick(
+        "指数5日涨跌%", "大盘5日涨跌%", "大盘5日%", "5日涨跌%",
+        "ret_5d", "index_ret_5d",
+    )
+    ret20 = _pick(
+        "指数20日涨跌%", "大盘20日涨跌%", "大盘20日%", "20日涨跌%",
+        "ret_20d", "index_ret_20d",
+    )
+    above: bool | None = None
+    for key in ("站上20日均线", "站上EMA20", "站上ema20", "above_ema20"):
+        if key not in ms:
+            continue
+        raw = ms.get(key)
+        if isinstance(raw, bool):
+            above = raw
+        elif raw is not None:
+            text = str(raw).strip().lower()
+            if text in ("是", "true", "1", "yes", "y"):
+                above = True
+            elif text in ("否", "false", "0", "no", "n"):
+                above = False
+        if above is not None:
+            break
+
+    bits: list[str] = []
+    if ret5 is not None:
+        bits.append(f"5日={ret5:+.2f}%")
+    if ret20 is not None:
+        bits.append(f"20日={ret20:+.2f}%")
+    if above is not None:
+        bits.append(f"站上EMA20={'是' if above else '否'}")
+    if bits:
+        return bits
+
+    # Unknown-but-harmless summary keys: keep a few numeric/string values so the
+    # prompt still sees the market context.  Date-like keys are never rendered.
+    for key, val in ms.items():
+        if str(key).lower() in ("as_of_date", "date", "trade_date", "end_trade_date"):
+            continue
+        num = _finite_number(val)
+        if num is not None:
+            bits.append(f"{key}={num:+.2f}")
+        elif isinstance(val, str) and 0 < len(val.strip()) <= 32:
+            bits.append(f"{key}={val.strip()}")
+        if len(bits) >= 4:
+            break
+    return bits
+
+
 def _render_card_block(c: dict, i: int = 1) -> str:
     """Render one anonymized selection card block (no code/name/date)."""
-    sc, score_label = _primary_score(c)
-    tag = "正向" if sc > 0 else "负向"
+    if not isinstance(c, dict):
+        c = {}
+    score, _has_excess, score_label = _score_info(c)
+    sc = float(score) if score is not None else 0.0
+    # Exact-zero excess or no result is neutral, never a loss.
+    if score is None or sc == 0.0:
+        tag = "中性"
+    elif sc > 0:
+        tag = "正向"
+    else:
+        tag = "负向"
+
     feats = c.get("features") or {}
     if not isinstance(feats, dict):
         feats = {}
@@ -211,41 +345,61 @@ def _render_card_block(c: dict, i: int = 1) -> str:
         primary = f"{score_label}{sc:+.2f}%"
 
     sector = c.get("sector") or feats.get("sector")
+    sector_text = str(sector).strip() if sector is not None else ""
     avg_amount = c.get("avg_amount_yi")
     if avg_amount is None:
         avg_amount = feats.get("avg_amount_yi")
     avg_amount = _finite_number(avg_amount)
 
-    feat_str = ""
-    if feats:
-        f_items = []
-        for k, label in (
-            ("slice_tag", "切片"),
-            ("ret_5d", "5日%"),
-            ("ret_20d", "20日%"),
-            ("vol_ratio", "量比"),
-            ("dist_ema20_atr", "距EMA20(ATR)"),
-            ("close_pos_20d", "20日位置"),
-        ):
-            if k in feats and feats[k] is not None:
-                v = feats[k]
-                v_num = _finite_number(v)
-                if v_num is not None:
-                    f_items.append(f"{label}={v_num:.2f}")
-        feat_str = " ".join(f_items)
+    f_items: list[str] = []
+    slice_tag = _render_slice_tag(feats.get("slice_tag") or c.get("slice_tag"))
+    if slice_tag:
+        f_items.append(f"切片={slice_tag}")
+    for k, label in (
+        ("ret_5d", "5日%"),
+        ("ret_20d", "20日%"),
+        ("vol_ratio", "量比"),
+        ("dist_ema20_atr", "距EMA20(ATR)"),
+        ("close_pos_20d", "20日位置"),
+    ):
+        if k in feats and feats[k] is not None:
+            v_num = _finite_number(feats[k])
+            if v_num is not None:
+                f_items.append(f"{label}={v_num:.2f}")
+    feat_str = " ".join(f_items)
 
     parts = [f"[选股例{i} {tag} 环境={c.get('regime', '')} 主评分={primary}]"]
-    if sector:
-        parts.append(f"  板块: {sector}")
+    if sector_text:
+        parts.append(f"  板块: {sector_text}")
+
+    # 板块排名 / 板块总数 / 板块 20 日涨跌（持久化在 features 内）。
+    rank = _int_or_none(_feature_or_top(c, feats, "sector_rank"))
+    total = _int_or_none(_feature_or_top(c, feats, "sector_total"))
+    sector_ret = _finite_number(_feature_or_top(c, feats, "sector_ret_20d"))
+    if rank is not None or total is not None:
+        rank_txt = f"#{rank}" if rank is not None else "#?"
+        if total is not None:
+            rank_txt += f"/{total}"
+        if sector_ret is not None:
+            rank_txt += f"({sector_ret:+.2f}%)"
+        parts.append(f"  板块排名: {rank_txt}")
+    elif sector_ret is not None:
+        parts.append(f"  板块20日涨跌: {sector_ret:+.2f}%")
+
     if feat_str:
         parts.append(f"  匿名特征: {feat_str}")
     if avg_amount is not None:
         parts.append(f"  流动性: 20日均额={avg_amount:.2f}亿")
+
+    ms_bits = _market_summary_bits(c.get("market_summary"))
+    if ms_bits:
+        parts.append("  大盘: " + " ".join(ms_bits))
+
     if c.get("thesis"):
         parts.append(f"  当时逻辑: {str(c['thesis'])[:160]}")
     r_parts = []
     for k, lbl in (("excess_5d", "5日超额"), ("excess_10d", "10日超额"), ("excess_20d", "20日超额")):
-        val = _finite_number(ev.get(k))
+        val = _forward_value(c, k)
         if val is not None:
             r_parts.append(f"{lbl}{val:+.2f}%")
     net_r = _finite_number(c.get("net_R"))
@@ -388,9 +542,51 @@ def _append_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         for r in rows:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            # 归档/压缩日志同样必须是严格 JSON：先清洗 NaN/Inf。
+            fh.write(json.dumps(
+                _json_safe(r), ensure_ascii=False, allow_nan=False,
+            ) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+
+
+def _is_train_selection_card(card: Any) -> bool:
+    """Compression is only ever allowed for explicit train cards."""
+    return isinstance(card, dict) and str(card.get("split")) == "train"
+
+
+def _selection_compress_eligible(
+    card: Any,
+    *,
+    as_of_date: int | None = None,
+    source_filter: str | None = None,
+    forbidden_codes: list[str] | None = None,
+    forbidden_names: list[str] | None = None,
+) -> bool:
+    """Eligibility gate: mature train card, matching source, audit-clean."""
+    if not _is_train_selection_card(card):
+        return False
+    maturity = _maturity_date(card)
+    if maturity is None:
+        return False
+    if as_of_date is not None:
+        # Only cards whose result is already known strictly before the cutoff
+        # may enter compression.
+        if maturity >= as_of_date:
+            return False
+    train_end = _date_to_int(TRAIN_END)
+    if train_end is not None and maturity > train_end:
+        return False
+    if source_filter is not None and _selection_source(card) != source_filter:
+        return False
+    if audit_card_payload(
+        card,
+        _render_card_block(card, 1),
+        forbidden_codes=forbidden_codes,
+        forbidden_names=forbidden_names,
+    ):
+        return False
+    return True
 
 
 class SelectionCardStore:
@@ -451,17 +647,31 @@ class SelectionCardStore:
 
     def _write_file(self, path: Path, cards: list[dict]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".jsonl.tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            for c in cards:
-                fh.write(json.dumps(c, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        # 唯一 pid+uuid 后缀：并发写同一 regime 文件时临时文件绝不互相覆盖；
+        # 写盘前清洗 NaN/Inf 并用 allow_nan=False 保证严格 JSON。
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as fh:
+                for c in cards:
+                    fh.write(json.dumps(
+                        _json_safe(c), ensure_ascii=False, allow_nan=False,
+                    ) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
-    def save_card(self, card: dict, *, forbidden_codes: list[str] | None = None,
+    def save_card(self, card: dict, *, compress_as_of_date: int | None = None,
+                  forbidden_codes: list[str] | None = None,
                   forbidden_names: list[str] | None = None) -> dict | bool:
         """幂等保存一张选股经验卡（按 card_id 去重）；训练期安全违规返回 False。"""
+        if not isinstance(card, dict):
+            return False
         codes, names = self._merge_forbidden(forbidden_codes, forbidden_names)
         regime = _safe_regime(str(card.get("regime", "")))
         rec = dict(card)
@@ -472,6 +682,20 @@ class SelectionCardStore:
             ep = rec.get("episode_id") or "sel"
             dt = _date_to_int(rec.get("as_of_date")) or 0
             rec["card_id"] = f"selcard_{ep}_{dt}"
+        # P1: sector context / market summary live in ``features`` and at the
+        # top level respectively; persist whatever the caller supplied so
+        # retrieval can render it without re-deriving.
+        feats_raw = rec.get("features")
+        feats = dict(feats_raw) if isinstance(feats_raw, dict) else {}
+        for key in ("sector_rank", "sector_total", "sector_ret_20d"):
+            if feats.get(key) is None and rec.get(key) is not None:
+                feats[key] = rec[key]
+        rec["features"] = feats
+        if rec.get("market_summary") is None:
+            meta = rec.get("meta")
+            selection = meta.get("selection") if isinstance(meta, dict) else None
+            if isinstance(selection, dict) and selection.get("market_summary") is not None:
+                rec["market_summary"] = selection["market_summary"]
         # P0-1: 持久化可训练日期（未来结果揭晓之后才允许作为训练样本）。
         available_at = _maturity_date(rec)
         if available_at is None:
@@ -503,8 +727,33 @@ class SelectionCardStore:
                 return rec
             existing.append(rec)
             self._write_file(path, existing)
-            self.maybe_compress(regime)
+            effective_as_of = (
+                compress_as_of_date if compress_as_of_date is not None
+                else rec.get("as_of_date")
+            )
+            effective_source = str(rec.get("source") or "").strip().lower() or None
+            self.maybe_compress(
+                regime,
+                as_of_date=effective_as_of,
+                source_filter=effective_source,
+                forbidden_codes=codes,
+                forbidden_names=names,
+            )
         return rec
+
+    def _archived_ids(self, regime: str | None = None) -> set[Any]:
+        """All card_ids ever archived for ``regime`` (or all regimes)."""
+        if regime is not None:
+            paths = [self._archive_path(regime)]
+        else:
+            archive_dir = self.cards_dir / "compressed_out"
+            paths = sorted(archive_dir.glob("*.jsonl")) if archive_dir.exists() else []
+        ids: set[Any] = set()
+        for path in paths:
+            for card in self._read_file(path):
+                if isinstance(card, dict) and card.get("card_id") is not None:
+                    ids.add(card.get("card_id"))
+        return ids
 
     def load_cards(self, regime: str | None = None) -> list[dict]:
         with _lock:
@@ -512,7 +761,11 @@ class SelectionCardStore:
                 path = self._path(regime)
                 if path.name.startswith("_"):
                     return []
-                return self._read_file(path)
+                archived = self._archived_ids(regime)
+                return [
+                    c for c in self._read_file(path)
+                    if isinstance(c, dict) and c.get("card_id") not in archived
+                ]
             if not self.cards_dir.exists():
                 return []
             out: list[dict] = []
@@ -520,7 +773,11 @@ class SelectionCardStore:
                 # 下划线开头是压缩日志等辅助文件，绝不是选股卡。
                 if p.name.startswith("_"):
                     continue
-                out.extend(self._read_file(p))
+                archived = self._archived_ids(p.stem)
+                out.extend(
+                    c for c in self._read_file(p)
+                    if isinstance(c, dict) and c.get("card_id") not in archived
+                )
             return out
 
     def pick_cards(
@@ -532,6 +789,7 @@ class SelectionCardStore:
         forbidden_codes: list[str] | None = None,
         forbidden_names: list[str] | None = None,
         source_filter: str | None = None,
+        allow_legacy: bool = False,
         overlap_exclude_days: int = OVERLAP_EXCLUDE_DAYS,
     ) -> list[dict]:
         """严格无未来函数检索：仅返回 train 且 available_at < as_of_date 且 <= TRAIN_END 的卡。"""
@@ -540,7 +798,7 @@ class SelectionCardStore:
         train_end = _date_to_int(TRAIN_END)
         if cutoff is None:
             return []
-        source_filter = str(source_filter).lower() if source_filter else None
+        source_filter = str(source_filter).strip().lower() if source_filter else None
         overlap_days = max(0, int(overlap_exclude_days or 0))
         raw = self.load_cards(regime)
         eligible = []
@@ -550,12 +808,13 @@ class SelectionCardStore:
             split = c.get("split")
             if split is not None and str(split) != "train":
                 continue
-            # Dummy / AI 来源隔离。
-            src = str(c.get("source") or "").strip().lower()
-            if source_filter == "ai" and src == "dummy":
-                continue
-            if source_filter == "dummy" and src not in ("dummy", ""):
-                continue
+            # 三态来源隔离：ai 只吃 ai，dummy 只吃 dummy；空来源/legacy 在
+            # 显式 source_filter 下默认拒绝，只有 allow_legacy=True 才放行。
+            src = _selection_source(c)
+            if source_filter is not None:
+                if src != source_filter:
+                    if not (allow_legacy and src == "legacy"):
+                        continue
             if overlap_days > 0:
                 as_of = _date_to_int(c.get("as_of_date"))
                 if as_of is not None:
@@ -619,10 +878,20 @@ class SelectionCardStore:
         self,
         regime: str,
         *,
+        as_of_date: int | None = None,
+        source_filter: str | None = None,
+        forbidden_codes: list[str] | None = None,
+        forbidden_names: list[str] | None = None,
         trigger: int = SELECTION_COMPRESS_TRIGGER,
         keep: int = SELECTION_COMPRESS_KEEP,
     ) -> dict:
         """Compress an over-full side, archiving drops and logging the event.
+
+        Cards are strictly partitioned into an ``eligible`` pool (matured train
+        card, provably available strictly before ``as_of_date``, matching
+        ``source_filter`` and passing the leak audit) and an ``untouched`` pool.
+        Only eligible cards may be sorted, dropped or archived; immature /
+        non-train / other-source / leaking cards are preserved verbatim.
 
         Compression always runs per ``source`` bucket (``ai`` / ``dummy`` /
         ``legacy``) independently, so Dummy selection cards never mix with or
@@ -631,6 +900,10 @@ class SelectionCardStore:
         safe = _safe_regime(regime)
         trigger = max(1, int(trigger))
         keep = max(0, int(keep))
+        codes, names = self._merge_forbidden(forbidden_codes, forbidden_names)
+        requested_as_of = as_of_date is not None
+        cutoff = _date_to_int(as_of_date) if requested_as_of else None
+        source_filter = str(source_filter).strip().lower() if source_filter else None
         path = self._path(safe)
         with _lock:
             cards = self._read_file(path)
@@ -638,15 +911,43 @@ class SelectionCardStore:
                 "regime": safe,
                 "trigger": trigger,
                 "keep": keep,
+                "as_of_date": cutoff,
                 "compressed": False,
                 "sides": {},
                 "kept": len(cards),
+                "untouched": 0,
                 "dropped": 0,
             }
             if not cards:
                 return base
-            buckets: dict[str, list[dict]] = {}
+            # An invalid explicit cutoff cannot prove maturity: fail closed and
+            # leave every card untouched.
+            if requested_as_of and cutoff is None:
+                base["untouched"] = len(cards)
+                return base
+
+            # 1) Strict partition.  Anything not provably eligible is untouched
+            #    and must never participate in ranking, archiving or eviction.
+            eligible: list[dict] = []
+            untouched: list[dict] = []
             for c in cards:
+                if _selection_compress_eligible(
+                    c,
+                    as_of_date=cutoff,
+                    source_filter=source_filter,
+                    forbidden_codes=codes,
+                    forbidden_names=names,
+                ):
+                    eligible.append(c)
+                else:
+                    untouched.append(c)
+            base["untouched"] = len(untouched)
+            if not eligible:
+                return base
+
+            # 2) Compress eligible cards only, per source bucket.
+            buckets: dict[str, list[dict]] = {}
+            for c in eligible:
                 buckets.setdefault(_selection_source(c), []).append(c)
             dropped_ids: set[int] = set()
             archive_rows: list[dict] = []
@@ -662,12 +963,18 @@ class SelectionCardStore:
                                            "kept": len(side_cards)}
                         continue
                     kept, dropped, how = _fallback_keep_selection(side_cards, keep)
+                    sides[side_key] = {
+                        "before": len(side_cards), "kept": len(kept),
+                        "dropped": len(dropped), "how": how,
+                    }
+                    if not dropped:
+                        # ``keep`` already covers the whole side: nothing is
+                        # archived, rewritten or logged.
+                        continue
                     for c in dropped:
                         dropped_ids.add(id(c))
                     archive_rows.extend(dropped)
                     changed = True
-                    sides[side_key] = {"before": len(side_cards), "kept": len(kept),
-                                      "dropped": len(dropped), "how": how}
                     logs.append({
                         "regime": safe,
                         "source": bucket,
@@ -675,12 +982,32 @@ class SelectionCardStore:
                         "how": how,
                         "trigger": trigger,
                         "keep": keep,
+                        "as_of_date": cutoff,
+                        "untouched": len(untouched),
                         "kept": [c.get("card_id") for c in kept],
                         "dropped": [c.get("card_id") for c in dropped],
                     })
             kept_cards = [c for c in cards if id(c) not in dropped_ids]
             if archive_rows:
-                _append_jsonl(self._archive_path(safe), archive_rows)
+                # 3) Archive append is idempotent by card_id; flush+fsync happen
+                #    inside ``_append_jsonl`` before the active file is rewritten.
+                archive_path = self._archive_path(safe)
+                existing_archive = self._read_file(archive_path)
+                archived_ids = {
+                    c.get("card_id") for c in existing_archive
+                    if isinstance(c, dict) and c.get("card_id") is not None
+                }
+                rows_to_append: list[dict] = []
+                for row in archive_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    cid = row.get("card_id")
+                    if cid is not None and cid in archived_ids:
+                        continue
+                    if cid is not None:
+                        archived_ids.add(cid)
+                    rows_to_append.append(row)
+                _append_jsonl(archive_path, rows_to_append)
             if logs:
                 _append_jsonl(self.cards_dir / "_compress_log.jsonl", logs)
             if changed:
@@ -730,16 +1057,27 @@ class SelectionCardStore:
         by_regime: dict[str, int] = {}
         wins = 0
         losses = 0
+        matured_train = 0
+        train_end = _date_to_int(TRAIN_END)
         for c in cards:
+            if not isinstance(c, dict):
+                continue
             reg = str(c.get("regime", "unknown"))
             by_regime[reg] = by_regime.get(reg, 0) + 1
             if _score_of(c) > 0:
                 wins += 1
             elif _score_of(c) < 0:
                 losses += 1
+            if _is_train_selection_card(c):
+                maturity = _maturity_date(c)
+                if maturity is not None and (
+                    train_end is None or maturity <= train_end
+                ):
+                    matured_train += 1
         return {
             "total": len(cards),
             "by_regime": by_regime,
             "wins": wins,
             "losses": losses,
+            "matured_train": matured_train,
         }

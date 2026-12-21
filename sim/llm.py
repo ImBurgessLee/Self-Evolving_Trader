@@ -24,12 +24,21 @@ OVERRIDE_MODEL: str = ""
 OVERRIDE_KEY: str = ""
 
 
+def _normalize_base(base: str) -> str:
+    """补齐百炼 Token Plan 兼容接口的版本路径，保留其他服务的自定义路径。"""
+    base = base.strip()
+    token_plan = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode"
+    if base.rstrip("/") == token_plan:
+        return token_plan + "/v1"
+    return base
+
+
 def _load_overrides() -> None:
     """启动时从本地文件载入用户填的 base/model/key。"""
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
     try:
         d = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
-        OVERRIDE_BASE = (d.get("base") or "").strip()
+        OVERRIDE_BASE = _normalize_base(d.get("base") or "")
         OVERRIDE_MODEL = (d.get("model") or "").strip()
         OVERRIDE_KEY = (d.get("key") or "").strip()
         if not OVERRIDE_BASE and (OVERRIDE_MODEL or OVERRIDE_KEY):
@@ -44,7 +53,7 @@ def set_overrides(base: str | None = None, model: str | None = None,
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
     if base is not None:
         previous = _base().rstrip("/")
-        OVERRIDE_BASE = base.strip()
+        OVERRIDE_BASE = _normalize_base(base)
         if _base().rstrip("/") != previous:
             OVERRIDE_KEY = ""
             OVERRIDE_MODEL = ""

@@ -254,6 +254,138 @@ def bars_to_text_1d(
     return "\n".join(lines)
 
 
+_RE_SECTOR_CODE = re.compile(
+    r"(?<![\d.])\d{6}(?:\.(?:SH|SZ|BJ|SI))?(?![\d.]|\.[A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _is_bool_value(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _finite_positive(value: Any) -> float | None:
+    if value is None or _is_bool_value(value):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _sanitize_sector_name(value: Any) -> str:
+    """行业名只能展示真实申万一级名称；任何 6 位代码（含 801010.SI）一律替换。"""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if _RE_SECTOR_CODE.search(text):
+        return "未知行业"
+    return text
+
+
+def _fmt_sector_ret(value: Any) -> str:
+    """统一口径：生产端 sector_ret_20d 已是百分数（2.0 == +2.0%）。"""
+    if value is None or _is_bool_value(value):
+        return "-"
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return "-"
+    if not math.isfinite(val):
+        return "-"
+    return f"{val:+.1f}%"
+
+
+def _frame_price_scale(df: pd.DataFrame | None, price_scale: float | None = None) -> float | None:
+    for raw in (price_scale, (df.attrs.get("price_scale") if df is not None else None)):
+        val = _finite_positive(raw)
+        if val is not None:
+            return val
+    return None
+
+
+def _row_limit_prices(row: Any) -> tuple[float | None, float | None]:
+    def _col(name: str) -> Any:
+        try:
+            return row.get(name) if hasattr(row, "get") else row[name]
+        except Exception:
+            return None
+
+    hi = _finite_positive(_col("limit_up")) or _finite_positive(_col("high_limited"))
+    lo = _finite_positive(_col("limit_down")) or _finite_positive(_col("low_limited"))
+    return hi, lo
+
+
+def _price_reference_text(df: pd.DataFrame | None, price_scale: float | None = None) -> str:
+    """归一化涨跌停带 + 1 tick 参考；不暴露真实价格或真实代码。"""
+    if df is None or len(df) == 0:
+        return ""
+    scale = _frame_price_scale(df, price_scale)
+    parts: list[str] = []
+    try:
+        hi, lo = _row_limit_prices(df.iloc[-1])
+    except Exception:
+        hi, lo = None, None
+    if hi is not None and lo is not None:
+        parts.append(f"本棒归一化涨跌停带: 涨停 {hi:.2f} / 跌停 {lo:.2f}")
+    elif hi is not None:
+        parts.append(f"本棒归一化涨停价: {hi:.2f}（跌停价缺失）")
+    elif lo is not None:
+        parts.append(f"本棒归一化跌停价: {lo:.2f}（涨停价缺失）")
+    if scale is not None:
+        parts.append(
+            f"归一化最小变动单位: 1 tick = 0.01 * scale = {0.01 * scale:.6g} 归一化点"
+            f"（scale={scale:.6g}）"
+        )
+    else:
+        parts.append(
+            "归一化最小变动单位: 1 tick = 0.01 * scale 归一化点"
+            "（scale 为价格归一化比例，真实最小价位为 0.01 元）"
+        )
+    return "；".join(parts)
+
+
+def _valid_trade_date(value: Any) -> bool:
+    if value is None or _is_bool_value(value):
+        return False
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(val) or val != int(val):
+        return False
+    d = int(val)
+    if not (19900101 <= d <= 21001231):
+        return False
+    y, m, day = d // 10000, (d // 100) % 100, d % 100
+    try:
+        import datetime as _dt
+        _dt.date(y, m, day)
+    except ValueError:
+        return False
+    return True
+
+
+def _bar_trade_date(bar: Any) -> int | None:
+    if bar is None:
+        return None
+    try:
+        raw = bar.get("trade_date") if hasattr(bar, "get") else bar["trade_date"]
+    except Exception:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val) or val != int(val):
+        return None
+    d = int(val)
+    return d if _valid_trade_date(d) else None
+
+
 def sector_context_text(sector_ctx: dict | None) -> str:
     """格式化匿名后的大势与板块相对强弱摘要（不含股票代码/名称/日期）。"""
     if not sector_ctx:
@@ -261,18 +393,12 @@ def sector_context_text(sector_ctx: dict | None) -> str:
     parts = []
     sector_name = sector_ctx.get("sector_name") or sector_ctx.get("sector")
     if sector_name:
-        parts.append(f"所属行业(申万一级): {sector_name}")
+        parts.append(f"所属行业(申万一级): {_sanitize_sector_name(sector_name) or '未知行业'}")
     if sector_ctx.get("sector_rank") is not None:
         total = sector_ctx.get("sector_total")
         rk = f"{sector_ctx['sector_rank']}/{total}" if total else str(sector_ctx["sector_rank"])
         parts.append(f"所属行业排名(申万一级): 第{rk}名")
-    if sector_ctx.get("sector_ret_20d") is not None:
-        try:
-            ret_val = float(sector_ctx["sector_ret_20d"])
-            if math.isfinite(ret_val):
-                parts.append(f"所属行业20日涨跌: {ret_val:+.1f}%")
-        except (TypeError, ValueError):
-            pass
+    parts.append(f"所属行业20日涨跌: {_fmt_sector_ret(sector_ctx.get('sector_ret_20d'))}")
     if sector_ctx.get("market_regime"):
         parts.append(f"市场环境: {sector_ctx['market_regime']}")
     if sector_ctx.get("market_summary"):
@@ -320,6 +446,10 @@ PLAN_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师。�
   （与程序独立 skip 分支一致，不会因为缺价位被打回）。
 - 有清晰结构、值得等待做多机会时，skip 填 0，并给出真实可用的 upper/lower。
 
+JSON 契约（plan）：
+- 只输出一个 JSON 对象；upper/lower 等全部价位一律使用归一化点，不是真实元。
+- skip 仅用于 plan（5~50 根）；decide 不允许输出 skip。
+
 下面的资料和例子都只是参考，不是规则，按你对这段行情的判断来。
 
 只输出一个 JSON，不要任何别的文字：
@@ -332,7 +462,8 @@ DECIDE_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师，
 核心市场规则（必须严守）：
 1. 仅做多（Long-Only）：空仓时只能挂买单（side="buy"），禁止做空开仓（place_stop/place_limit 的 side="sell" 仅允许在已持多单且未处于 T+1 锁仓时作为反向平仓触发单）。
 2. T+1 交收：买入当天（显示“T+1锁仓中”）禁止一切卖出（止损、TP1、TP2、反向平仓均延后至次一交易日）；
-   锁仓期间触及止损不会排队成交，而是在次日解锁/开板后按实时行情重新判价。
+   锁仓期间即使盘中触及止损/止盈，也不会排队形成“次日必成交”的订单；解锁/开板后按届时实时行情重新判价，
+   不能假设次日一定按计划价成交。
 3. ±10% 涨跌停与停牌：一字涨停买不进，挂单价不得高于涨停价；一字跌停卖不出，止损将被迫顺延到开板后更差价格。
 4. 隔夜跳空：15:00 尾盘新单从次日开盘开始参与撮合，并立刻暴露在 09:30 隔夜跳空风险下；盘中已有挂单若当日成交，则按当日规则成交并进入 T+1 锁仓。两者要分开评估。
 5. 非对称交易成本：卖出叠加单边印花税与佣金、滑点，禁止剥头皮和窄止盈频繁进出。
@@ -363,7 +494,8 @@ DECIDE_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师，
   则严禁挂限价单，改为 hold，或等真突破出现跟随/回踩确认后再用突破单 place_stop 顺势做多。
 - 破例（趋势里用限价单，或震荡里挂限价单）必须在 reason 里说明理由：为何不用突破单、为何判断边界不易被突破。
 
-明确出场机制与 T+1 / 反向单语义：
+明确出场机制与 T+1 / 仓位生命周期 / 反向单语义：
+- 仓位生命周期：开仓固定 100% 满仓（不可加仓、不可手动部分减仓）。次日起已解锁状态下，价格触及 TP1 时系统自动平仓 50% 落袋（若 TP1 == TP2 则一次性全平 100%），剩余 50% 仓位保持原止损不变，等待触及 TP2、原止损、反向平仓触发单或超时自动平仓。
 - 你不能主动市价平仓。有持仓时，出场只能靠止盈（tp1/tp2）、止损、反向平仓触发单或到时间自动出场。
 - 成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
 - T+1 锁仓期间禁止挂反向卖出平仓单（系统会拒绝）。只有在已解锁（次一交易日起）持有买单时，
@@ -410,8 +542,14 @@ DECIDE_SYSTEM_ASHARE = """你是 A 股主板价格行为波段交易分析师，
 或者为什么没参考（背景不符、信号棒太差、方程不成立等）。不要编造 A 股胜率数字。
 
 只输出一个 JSON，不要任何别的文字：
-{"action":"五选一","side":"buy或sell(空仓开仓只能buy)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前五类周期之一","reason":"说明1d共振、时段/T+1/隔夜风险、止损止盈与支撑阻力结构位"}
+{"action":"hold/place_stop/place_limit/cancel/modify 五选一","side":"buy或sell(空仓开仓只能buy)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前五类周期之一","reason":"说明1d共振、时段/T+1/隔夜风险、止损止盈与支撑阻力结构位"}
 不下单（hold/cancel）时 entry/sl/tp1/tp2 填 0；modify 时 entry/sl 填 0，只填要延伸的新 tp1/tp2。
+
+JSON 契约（decide，必须严格遵守）：
+- action 只能是 hold / place_stop / place_limit / cancel / modify 五个有效动作之一；绝不允许 skip
+  （skip 只用于开局 plan）。close 已禁用，不能主动市价平仓。
+- entry/sl/tp1/tp2/upper/lower 全部使用归一化点，不是真实元；禁止输出 NaN/Inf/负数或空字符串。
+- 开仓多单必须满足 sl < entry < tp1 <= tp2；tp2 缺失或不合法时程序会回退为 tp1，不会替你猜目标。
 """
 
 
@@ -426,7 +564,8 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
                       daily_df: pd.DataFrame | None = None,
                       sector_ctx: dict | None = None,
                       anchor_trade_date: int | None = None,
-                      trading_dates: list[int] | None = None) -> tuple[str, str]:
+                      trading_dates: list[int] | None = None,
+                      price_scale: float | None = None) -> tuple[str, str]:
     min_atr = _min_tp1_atr()
     system = (
         PLAN_SYSTEM_ASHARE.replace("{MIN_TP1_ATR}", f"{min_atr:g}")
@@ -455,6 +594,9 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
         )
     if extra:
         parts.append("【补充上下文】\n" + extra)
+    ref_txt = _price_reference_text(warmup, price_scale)
+    if ref_txt:
+        parts.append("【归一化价格参考】\n" + ref_txt)
     # 最新 60m K 线固定放在最底部
     parts.append(
         "【当前周期 60m（相对日期+时段，最底部为最新已收盘 K 线）】\n"
@@ -470,7 +612,8 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         daily_df: pd.DataFrame | None = None,
                         sector_ctx: dict | None = None,
                         anchor_trade_date: int | None = None,
-                        trading_dates: list[int] | None = None) -> tuple[str, str]:
+                        trading_dates: list[int] | None = None,
+                        price_scale: float | None = None) -> tuple[str, str]:
     min_atr = _min_tp1_atr()
     system = (
         DECIDE_SYSTEM_ASHARE.replace("{MIN_TP1_ATR}", f"{min_atr:g}")
@@ -505,6 +648,9 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     parts.append("【当前持仓/挂单与 T+1 状态】\n" + state_text)
     if extra:
         parts.append("【补充上下文】\n" + extra)
+    ref_txt = _price_reference_text(ctx, price_scale)
+    if ref_txt:
+        parts.append("【归一化价格参考】\n" + ref_txt)
     # 最新 60m K 线固定放在最底部
     parts.append(
         "【当前周期 60m（相对日期+时段，最底部为最新已收盘 K 线）】\n"
@@ -513,18 +659,121 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     return system, "\n\n".join(parts)
 
 
-def state_to_text(state, current_trade_date: int | None = None) -> str:
-    """格式化持仓与挂单状态，明确标示 A 股 T+1 锁仓状态（不暴露真实交易日数字）。"""
+def _sell_block_status(rules: Any, bar: Any) -> str:
+    """Explicitly describe this bar's limit-down / suspension sell obstruction."""
+    if bar is None:
+        return "本棒跌停/停牌卖出受阻状态: 无法确认（缺最新K线）"
+    try:
+        blocked, reason = rules.is_sell_blocked(bar)
+    except Exception:
+        blocked, reason = True, "规则校验异常，按卖出受阻处理"
+    if blocked:
+        return f"本棒卖出受阻: {reason or '跌停/停牌'}（即使已解锁本棒也无法卖出）"
+    try:
+        close_blocked, close_reason = rules.is_close_sell_blocked(bar)
+    except Exception:
+        close_blocked, close_reason = False, ""
+    if close_blocked:
+        return f"本棒收盘卖出受阻: {close_reason or '收盘跌停/停牌'}"
+    return "本棒卖出不受跌停/停牌限制"
+
+
+def format_ashare_state(
+    state,
+    current_trade_date: int | None = None,
+    latest_bar: Any = None,
+    price_scale: float | None = None,
+) -> str:
+    """格式化持仓与挂单状态，T+1 判定与撮合引擎共用 AShareRules.is_locked_t1。"""
+    from sim.ashare_rules import AShareRules
+
+    rules = AShareRules()
+    lock_bar = latest_bar
+    if lock_bar is None and current_trade_date is not None:
+        lock_bar = {"trade_date": current_trade_date}
+
+    def _price_ref() -> str:
+        if latest_bar is None:
+            return ""
+        try:
+            one = pd.DataFrame([latest_bar])
+            return _price_reference_text(one, price_scale)
+        except Exception:
+            return ""
+
+    sell_txt = _sell_block_status(rules, latest_bar)
+    ref_txt = _price_ref()
     if state.position is not None:
         p = state.position
-        locked = False
-        if p.entry_trade_date is not None and current_trade_date is not None:
-            locked = int(current_trade_date) <= int(p.entry_trade_date)
-        lock_txt = "【T+1锁仓中：今日不可卖出/止损/止盈，须次日解锁】" if locked else "【可卖出(已解锁)】"
+        if not _valid_trade_date(p.entry_trade_date):
+            lock_txt = "【T+1锁仓中：买入交易日无法确认，按锁仓处理】"
+        elif _bar_trade_date(lock_bar) is None:
+            lock_txt = "【T+1锁仓中：无法确认最新交易日，按锁仓处理】"
+        else:
+            try:
+                locked = bool(rules.is_locked_t1(p, lock_bar))
+            except Exception:
+                locked = True
+            lock_txt = (
+                "【T+1锁仓中：今日不可卖出/止损/止盈，解锁后按届时行情重判】"
+                if locked else "【已解锁：可按实时行情卖出/止损/止盈】"
+            )
         half_txt = "(TP1已平半仓，止损锁定，只能延伸TP2)" if p.half_closed else "(止损锁定，只能延伸TP1或TP2)"
+        risk = _finite_positive(getattr(p, "initial_risk", None))
+        if risk is None:
+            diff = abs(float(p.entry) - float(p.sl))
+            risk = diff if math.isfinite(diff) and diff > 0.0 else None
+        realized_r = 0.0
+        try:
+            rv = float(getattr(p, "realized_R", 0.0) or 0.0)
+            if math.isfinite(rv):
+                realized_r = rv
+        except (TypeError, ValueError, OverflowError):
+            realized_r = 0.0
+        if p.half_closed:
+            tp1_px = _finite_positive(getattr(p, "tp1_exit_px", None)) or float(p.tp1)
+            size_txt = (
+                f"剩余仓位: 50%（TP1已于 {tp1_px:.2f} 自动平仓50%，已锁定 {realized_r:+.2f}R；"
+                f"剩50%等待 TP2={p.tp2:.2f} 或原止损 {p.sl:.2f}）"
+            )
+            rem_weight = 0.5
+        else:
+            size_txt = f"剩余仓位: 100%（TP1={p.tp1:.2f} 尚未触发，触及后自动平50%）"
+            rem_weight = 1.0
+        pnl_txt = ""
+        cur_close = None
+        if latest_bar is not None:
+            try:
+                raw_c = latest_bar.get("close") if hasattr(latest_bar, "get") else latest_bar["close"]
+            except Exception:
+                raw_c = None
+            cur_close = _finite_positive(raw_c)
+        if risk is not None:
+            if cur_close is not None:
+                leg_r = ((cur_close - float(p.entry)) / risk) if p.side == "buy" else ((float(p.entry) - cur_close) / risk)
+                rem_r = rem_weight * leg_r
+                comb_r = realized_r + rem_r
+                floor_r = realized_r - rem_weight
+                pct_chg = ((cur_close - float(p.entry)) / float(p.entry) * 100.0) if float(p.entry) > 0 else 0.0
+                if p.half_closed:
+                    pnl_txt = (
+                        f"\n盈亏快照: 初始1R风险={risk:.2f}，当前收={cur_close:.2f}({pct_chg:+.1f}%)，"
+                        f"已落袋 {realized_r:+.2f}R + 剩半仓浮盈 {rem_r:+.2f}R = 合计约 {comb_r:+.2f}R"
+                        f"（若打原止损总毛收益约 {floor_r:+.2f}R）"
+                    )
+                else:
+                    pnl_txt = (
+                        f"\n盈亏快照: 初始1R风险={risk:.2f}，当前收={cur_close:.2f}({pct_chg:+.1f}%)，"
+                        f"整仓浮盈 {leg_r:+.2f}R"
+                    )
+            else:
+                pnl_txt = f"\n盈亏快照: 初始1R风险={risk:.2f}"
         text = (
             f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
-            f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} {lock_txt} {half_txt}"
+            f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} {lock_txt} {half_txt}\n"
+            f"{size_txt}{pnl_txt}\n"
+            f"T+1语义: 锁仓期间即使盘中触及止损/止盈，也不会排队形成次日必成交订单；"
+            f"解锁/开板后按届时实时行情重新判断是否成交。\n{sell_txt}"
         )
         if state.pending is not None and state.pending.side != p.side:
             o = state.pending
@@ -532,14 +781,38 @@ def state_to_text(state, current_trade_date: int | None = None) -> str:
                 f"\n已挂反向平仓单: {o.kind} {o.side} 触发价{o.entry:.2f}"
                 "（仅平仓不开空；T+1锁仓期间不会成交，解锁后触及即平仓；可 cancel 撤销）"
             )
+        if ref_txt:
+            text += "\n" + ref_txt
         return text
     if state.pending is not None:
         o = state.pending
-        return (
+        text = (
             f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "
-            f"tp1={o.tp1:.2f} tp2={o.tp2:.2f}（成交当日将进入 T+1 锁仓）"
+            f"tp1={o.tp1:.2f} tp2={o.tp2:.2f}（成交当日将进入 T+1 锁仓；"
+            f"成交前不承诺次日一定成交）\n{sell_txt}"
         )
-    return "空仓，无挂单（仅可挂 buy 买单或 hold 观望）。"
+        if ref_txt:
+            text += "\n" + ref_txt
+        return text
+    text = f"空仓，无挂单（仅可挂 buy 买单或 hold 观望）。\n{sell_txt}"
+    if ref_txt:
+        text += "\n" + ref_txt
+    return text
+
+
+def state_to_text(
+    state,
+    current_trade_date: int | None = None,
+    latest_bar: Any = None,
+    price_scale: float | None = None,
+) -> str:
+    """Backward-compatible alias for :func:`format_ashare_state`."""
+    return format_ashare_state(
+        state,
+        current_trade_date=current_trade_date,
+        latest_bar=latest_bar,
+        price_scale=price_scale,
+    )
 
 
 SELECT_SYSTEM_ASHARE = """你是 A 股主板量化选股分析师。所有候选股票的代码、名称和真实日历日期均已严格匿名化，只提供匿名代号（如 S01..S20）和相对量化特征。行业列给的是申万一级行业真实名称（不是股票名称，也不含代码）。
@@ -574,11 +847,11 @@ SELECT_SYSTEM_ASHARE = """你是 A 股主板量化选股分析师。所有候选
 
 
 def _num_or_none(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
+    if val is None or _is_bool_value(val):
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -628,15 +901,16 @@ def build_select_prompt(market_ctx: dict, candidates: list[dict],
                 ret = item.get("ret_20d", item.get("ret", item.get("return", 0.0)))
                 lbl = "板块"
                 if item.get("sector") or item.get("industry") or item.get("name"):
-                    lbl = str(item.get("sector") or item.get("industry") or item.get("name"))
+                    lbl = _sanitize_sector_name(
+                        item.get("sector") or item.get("industry") or item.get("name")
+                    ) or "未知行业"
                 try:
                     rv = float(ret)
                     if not math.isfinite(rv):
                         top_strs.append(f"#{idx} {lbl}")
                     else:
-                        # cache.get_industry_ranks 返回小数收益率（0.05 = +5%）
-                        if abs(rv) <= 1.0 and "ret_20d_pct" not in item:
-                            rv *= 100.0
+                        # 统一口径：ret_20d 是小数收益率（0.05 = +5%），不再猜测。
+                        rv *= 100.0
                         top_strs.append(f"#{idx} {lbl}({rv:+.1f}%)")
                 except (TypeError, ValueError):
                     top_strs.append(f"#{idx} {lbl}")
@@ -650,7 +924,9 @@ def build_select_prompt(market_ctx: dict, candidates: list[dict],
     rows = [header]
     for c in candidates:
         alias = str(c.get("alias", ""))
-        sector = str(c.get("sector") or c.get("industry") or c.get("industry_name") or "").strip() or "-"
+        sector = _sanitize_sector_name(
+            c.get("sector") or c.get("industry") or c.get("industry_name")
+        ) or "-"
         stag = str(c.get("slice_tag", "-"))
         sector_rank_txt = "-"
         raw_rank = c.get("sector_rank")
@@ -662,7 +938,8 @@ def build_select_prompt(market_ctx: dict, candidates: list[dict],
             if rank_int is not None:
                 sector_ret = _num_or_none(c.get("sector_ret_20d"))
                 sector_rank_txt = (
-                    f"#{rank_int}({sector_ret:+.1f}%)" if sector_ret is not None else f"#{rank_int}"
+                    f"#{rank_int}({sector_ret:+.1f}%)"
+                    if sector_ret is not None else f"#{rank_int}"
                 )
         r5 = _fmt_num(c.get("ret_5d"), ".2f", signed=True)
         r20 = _fmt_num(c.get("ret_20d"), ".2f", signed=True)

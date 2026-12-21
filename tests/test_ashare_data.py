@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import unittest
@@ -18,9 +19,12 @@ import pandas as pd
 from ashare import anonymizer as A
 from ashare import calendar as CAL
 from ashare import config as C
-from ashare.cache import AShareCache
+from ashare import galaxy_data as GD
+from ashare.cache import AShareCache, _wilder_atr
 from ashare.galaxy_data import (
+    FactorDataUnavailable,
     GalaxyDataClient,
+    _norm_date_int,
     normalize_60m_timestamps,
     select_pilot_codes,
 )
@@ -98,6 +102,8 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(C.HIGH_TF, "1d")
         self.assertEqual(C.MAIN_INDICES, ["000001.SH", "000300.SH"])
         self.assertEqual(C.LIMIT_RATE_MAIN, 0.10)
+        self.assertEqual(C.LIMIT_RATE_ST, 0.05)
+        self.assertEqual(C.MIN_GAP_FILL_RR, 0.5)
         self.assertEqual(C.TRAIN_START, 20210101)
         self.assertEqual(C.TRAIN_END, 20241231)
         self.assertEqual(C.TEST_START, 20250101)
@@ -262,6 +268,20 @@ class TestCalendar(unittest.TestCase):
         self.assertEqual(CAL.ts_to_date_hm(CAL.bar_close_time(t1400, "60m")), (20250102, "15:00"))
         self.assertEqual(CAL.bar_close_time(t0930, "30m"), t0930 + 1800)
         self.assertEqual(CAL.ts_to_date_hm(CAL.bar_close_time(t0930, "1d")), (20250102, "15:00"))
+
+    def test_extract_hm_converts_tz_aware_values_to_china_timezone(self) -> None:
+        # 01:30 UTC == 09:30 CST; 07:00 UTC == 15:00 CST.
+        utc_0930 = pd.Timestamp("2025-01-02 01:30:00", tz="UTC")
+        utc_1500 = pd.Timestamp("2025-01-02 07:00:00", tz="UTC")
+        self.assertEqual(CAL._extract_hm(utc_0930), "09:30")
+        self.assertEqual(CAL._extract_hm(utc_1500), "15:00")
+        dt_utc = datetime.datetime(2025, 1, 2, 1, 30, tzinfo=datetime.timezone.utc)
+        self.assertEqual(CAL._extract_hm(dt_utc), "09:30")
+        self.assertEqual(CAL._extract_hm("2025-01-02 01:30:00+00:00"), "09:30")
+        # Naive values are already China local time and must not be shifted twice.
+        self.assertEqual(CAL._extract_hm(datetime.datetime(2025, 1, 2, 15, 0)), "15:00")
+        self.assertEqual(CAL._extract_hm(datetime.time(11, 30)), "11:30")
+        self.assertEqual(CAL._extract_hm(CAL.date_hm_to_ts(20250102, "15:00")), "15:00")
 
     def test_daily_closed_before_no_lookahead(self) -> None:
         dates = [20250102, 20250103, 20250106]
@@ -524,6 +544,174 @@ class TestCache(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
 
+    def test_upsert_daily_bars_null_factor_and_coalesce_guard(self) -> None:
+        base = {
+            "code": "600000.SH", "trade_date": 20240102,
+            "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0,
+            "volume": 1000.0, "amount": 10000.0,
+        }
+        self.cache.upsert_daily_bars([dict(base)])
+        row = self.cache.get_cross_section(20240102).iloc[0]
+        # Missing adj_factor / limit prices / pre_close must be NULL, never 1.0 or 0.0.
+        for col in ("adj_factor", "pre_close", "high_limited", "low_limited"):
+            self.assertTrue(pd.isna(row[col]), msg=f"{col} must be NULL")
+        # 未提供 is_st（None）时必须存 NULL，而不是伪造 0。
+        self.assertTrue(pd.isna(row["is_st"]))
+
+        self.cache.upsert_daily_bars([dict(
+            base, adj_factor=2.0, pre_close=10.0,
+            high_limited=11.0, low_limited=9.0,
+        )])
+        row2 = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertAlmostEqual(float(row2["adj_factor"]), 2.0)
+        self.assertAlmostEqual(float(row2["pre_close"]), 10.0)
+
+        # A re-ingest without is_st must store NULL and preserve the historical ST=1.
+        self.cache.upsert_daily_bars([dict(
+            base, adj_factor=2.0, pre_close=10.0,
+            high_limited=11.0, low_limited=9.0, is_st=1,
+        )])
+        row_st = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertEqual(int(row_st["is_st"]), 1)
+
+        # Re-ingesting the same bar without factors/limits/ST flags must NOT wipe
+        # valid history (ON CONFLICT COALESCE): adj_factor, pre_close, both limit
+        # prices and is_st=1 are all protected from an empty response.
+        self.cache.upsert_daily_bars([dict(base)])
+        row3 = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertAlmostEqual(float(row3["adj_factor"]), 2.0)
+        self.assertAlmostEqual(float(row3["pre_close"]), 10.0)
+        self.assertAlmostEqual(float(row3["high_limited"]), 11.0)
+        self.assertAlmostEqual(float(row3["low_limited"]), 9.0)
+        self.assertEqual(int(row3["is_st"]), 1)
+
+        # Non-positive factor values are treated as missing, never overwriting 2.0.
+        self.cache.upsert_daily_bars([dict(base, adj_factor=0.0)])
+        row4 = self.cache.get_cross_section(20240102).iloc[0]
+        self.assertAlmostEqual(float(row4["adj_factor"]), 2.0)
+
+    def test_read_side_forward_fills_factors_and_fails_closed(self) -> None:
+        dates = [20240102, 20240103, 20240104]
+        # Only 20240102 carries a valid factor; later rows are NULL in the DB.
+        self.cache.upsert_daily_bars(_make_daily_records(
+            "600001.SH", dates, [10.0, 10.2, 10.4], adj_factors=[2.0, None, None]))
+        df = self.cache.load_daily_adjusted("600001.SH", as_of_date=dates[-1])
+        # Forward-fill 2.0/2.0 == 1.0 for every row (a naive 1.0 default would halve them).
+        np.testing.assert_allclose(df["close"].values, [10.0, 10.2, 10.4])
+
+        # A window that starts AFTER the only stored factor row must still look back
+        # into DB history instead of falling back to ratio 1.0 / unadjusted prices.
+        later = self.cache.load_daily_adjusted(
+            "600001.SH", as_of_date=dates[-1], start_date=dates[1])
+        np.testing.assert_allclose(later["close"].values, [10.2, 10.4])
+
+        # Whole segment without any valid factor -> fail-closed, neither daily nor 60m.
+        self.cache.upsert_daily_bars(_make_daily_records(
+            "600002.SH", dates, [10.0, 10.0, 10.0],
+            adj_factors=[None, None, None]))
+        self.cache.upsert_bars_60m(_make_60m_records("600002.SH", dates))
+        with self.assertRaises(ValueError):
+            self.cache.load_daily_adjusted("600002.SH", as_of_date=dates[-1])
+        with self.assertRaises(ValueError):
+            self.cache.load_60m_adjusted("600002.SH", as_of_date=dates[-1])
+
+    def test_upsert_60m_bars_dedupes_by_code_date_slot(self) -> None:
+        d = 20240102
+        self.cache.upsert_daily_bars(_make_daily_records("600519.SH", [d], [10.0]))
+        recs = _make_60m_records("600519.SH", [d])
+        # Duplicate 09:30 slot with a different ts: only the last one may survive.
+        dup = dict(recs[0], ts=recs[0]["ts"] + 1, close=99.0)
+        self.cache.upsert_bars_60m(recs + [dup])
+        self.assertEqual(self.cache.stats()["bars_60m_rows"], 4)
+        df = self.cache.load_60m_adjusted("600519.SH", as_of_date=d)
+        self.assertEqual(len(df), 4)
+        slot_930 = df[df["slot"] == "09:30"].iloc[0]
+        self.assertAlmostEqual(float(slot_930["close"]), 99.0)
+
+    def test_has_60m_coverage_trading_dates_and_slot_integrity(self) -> None:
+        d1, d2 = 20240102, 20240103
+        self.cache.upsert_calendar([d1, d2])
+        self.cache.upsert_daily_bars(_make_daily_records("600519.SH", [d1], [10.0]))
+        self.cache.upsert_bars_60m(_make_60m_records("600519.SH", [d1]))
+
+        self.assertTrue(self.cache.has_60m_coverage(
+            "600519.SH", d1, d1, trading_dates=[d1]))
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d2, trading_dates=[d1, d2]))
+        # Trading dates outside [begin, end] leave nothing to verify -> fail-closed.
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d1, trading_dates=[20240109]))
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d1, trading_dates=[]))
+
+        # Duplicate canonical slot (bypassing upsert dedupe) must invalidate coverage.
+        self.cache._conn.execute(
+            "INSERT INTO bars_60m(code, ts, close_ts, trade_date, slot, "
+            "open, high, low, close, volume, amount) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("600519.SH", 123456789, 123456789, d1, "09:30",
+             10.0, 10.1, 9.9, 10.0, 100.0, 1000.0),
+        )
+        self.cache._conn.commit()
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d1, trading_dates=[d1]))
+
+        # An extra non-canonical slot is also rejected even with the 4 canonical ones.
+        self.cache._conn.execute(
+            "DELETE FROM bars_60m WHERE ts = ?", (123456789,))
+        self.cache._conn.execute(
+            "INSERT INTO bars_60m(code, ts, close_ts, trade_date, slot, "
+            "open, high, low, close, volume, amount) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("600519.SH", 123456790, 123456790, d1, "11:30",
+             10.0, 10.1, 9.9, 10.0, 100.0, 1000.0),
+        )
+        self.cache._conn.commit()
+        self.assertFalse(self.cache.has_60m_coverage(
+            "600519.SH", d1, d1, trading_dates=[d1]))
+
+    def test_wilder_atr_ignores_non_positive_and_nan_prices(self) -> None:
+        rows = [
+            {"high": 10.0 + i * 0.1, "low": 9.0 + i * 0.1, "close": 9.5 + i * 0.1}
+            for i in range(20)
+        ]
+        rows[15] = {"high": 0.0, "low": float("nan"), "close": -1.0}
+        atr = _wilder_atr(pd.DataFrame(rows), 14)
+        self.assertTrue(pd.notna(atr.iloc[14]))
+        # 坏行不参与 TR：既不能把 ATR 污染成 NaN，也不能让它突然爆量。
+        self.assertAlmostEqual(
+            float(atr.iloc[15]), float(atr.iloc[14]), places=6)
+        self.assertTrue(pd.notna(atr.iloc[16]))
+        self.assertGreater(float(atr.iloc[16]), 0.0)
+        self.assertLess(float(atr.iloc[16]), 5.0)
+
+    def test_stale_index_window_and_industry_ranks_log_warnings(self) -> None:
+        dates = [20240102, 20240103]
+        self.cache.upsert_stock_meta([{
+            "code": "600519.SH", "name": "A",
+            "industry_code": "IND_A", "industry_name": "食品饮料",
+            "list_date": 20010101,
+        }])
+        self.cache.upsert_index_daily([
+            {"code": "000300.SH", "trade_date": d, "open": 100, "high": 100,
+             "low": 100, "close": 100.0, "volume": 1, "amount": 1}
+            for d in dates
+        ] + [
+            {"code": "IND_A", "trade_date": d, "open": 100, "high": 100,
+             "low": 100, "close": 100.0 + i, "volume": 1, "amount": 1}
+            for i, d in enumerate(dates)
+        ])
+
+        with self.assertLogs("ashare.cache", level="WARNING") as cm:
+            win = self.cache.get_index_window("000300.SH", 20240110, n_days=5)
+        self.assertEqual(int(win["trade_date"].iloc[-1]), 20240103)
+        self.assertTrue(any("stale" in msg for msg in cm.output), cm.output)
+
+        with self.assertLogs("ashare.cache", level="WARNING") as cm2:
+            ranks = self.cache.get_industry_ranks(20240110, lookback=5)
+        self.assertFalse(ranks.empty)
+        self.assertTrue(any("stale" in msg for msg in cm2.output), cm2.output)
+
 
 class TestGalaxyDataOffline(unittest.TestCase):
     def test_normalize_60m_timestamps_open_and_close_styles(self) -> None:
@@ -552,6 +740,73 @@ class TestGalaxyDataOffline(unittest.TestCase):
             msg = str(ctx.exception)
             self.assertIn("AD_PASSWORD", msg)
             self.assertNotIn("SECRET_USER_XYZ", msg)
+
+    def test_enter_skips_trade_center_init_and_restores_hook(self) -> None:
+        init_cgst_calls: list[tuple] = []
+
+        def fake_orig_init_cgst(username, password):
+            init_cgst_calls.append((username, password))
+
+        fake_trade = SimpleNamespace(init_cgst=fake_orig_init_cgst)
+        login_calls: list[dict] = []
+
+        # Build a fake login function whose __globals__ mimics AmazingData.login.tgw_login.login
+        ns: dict = {"trade": fake_trade, "login_calls": login_calls}
+        exec(
+            "def fake_login(username, password, host, port):\n"
+            "    trade.init_cgst(username, password)\n"
+            "    login_calls.append({'username': username, 'host': host, 'port': port})\n"
+            "    return True\n",
+            ns,
+        )
+
+        fake_base = mock.Mock()
+        fake_base.get_calendar.return_value = [20250102, 20250103]
+        fake_ad = SimpleNamespace(
+            login=ns["fake_login"],
+            logout=mock.Mock(),
+            BaseData=lambda: fake_base,
+            MarketData=lambda cal: mock.Mock(),
+            InfoData=lambda: mock.Mock(),
+        )
+
+        env = {
+            "AD_USERNAME": "u_test",
+            "AD_PASSWORD": "p_test",
+            "AD_HOST": "127.0.0.1",
+            "AD_PORT": "8600",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.dict(sys.modules, {"AmazingData": fake_ad}):
+            with GalaxyDataClient() as client:
+                self.assertEqual(client._calendar, [20250102, 20250103])
+
+        self.assertEqual(len(login_calls), 1)
+        self.assertEqual(init_cgst_calls, [])
+        self.assertIs(fake_trade.init_cgst, fake_orig_init_cgst)
+
+    def test_enter_restores_trade_center_hook_on_login_error(self) -> None:
+        def fake_orig_init_cgst(username, password):
+            raise AssertionError("trade.init_cgst should not be called")
+
+        fake_trade = SimpleNamespace(init_cgst=fake_orig_init_cgst)
+        ns: dict = {"trade": fake_trade}
+        exec(
+            "def failing_login(username, password, host, port):\n"
+            "    trade.init_cgst(username, password)\n"
+            "    raise RuntimeError('tgw failure')\n",
+            ns,
+        )
+        fake_ad = SimpleNamespace(login=ns["failing_login"])
+        env = {
+            "AD_USERNAME": "u_test",
+            "AD_PASSWORD": "p_test",
+            "AD_HOST": "127.0.0.1",
+            "AD_PORT": "8600",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.dict(sys.modules, {"AmazingData": fake_ad}):
+            with self.assertRaisesRegex(RuntimeError, "tgw failure"):
+                GalaxyDataClient().__enter__()
+        self.assertIs(fake_trade.init_cgst, fake_orig_init_cgst)
 
     def test_select_pilot_codes_stratified_and_deterministic(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -649,6 +904,246 @@ class TestGalaxyDataOffline(unittest.TestCase):
                 client._market.query_kline.assert_not_called()
             finally:
                 cache.close()
+
+    def _mock_sync_client(self, tmp: str) -> GalaxyDataClient:
+        client = GalaxyDataClient(local_info_dir=Path(tmp) / "info")
+        client._ad = SimpleNamespace(constant=SimpleNamespace(
+            Period=SimpleNamespace(
+                day=SimpleNamespace(value=10000),
+                min60=SimpleNamespace(value=10006),
+            )))
+        client._base = mock.Mock()
+        client._market = mock.Mock()
+        client._info = mock.Mock()
+        return client
+
+    def test_norm_date_int_distinguishes_8_10_13_digit_values(self) -> None:
+        self.assertEqual(_norm_date_int(20250102), 20250102)
+        self.assertEqual(_norm_date_int("20250102"), 20250102)
+        self.assertEqual(_norm_date_int(20250102.0), 20250102)
+        self.assertEqual(_norm_date_int(np.int64(20250102)), 20250102)
+        # 10-digit epoch seconds and 13-digit epoch milliseconds (both UTC+8).
+        self.assertEqual(_norm_date_int(1704153600), 20240102)
+        self.assertEqual(_norm_date_int(1704153600000), 20240102)
+        self.assertEqual(_norm_date_int("1704153600"), 20240102)
+        self.assertEqual(_norm_date_int("1704153600000"), 20240102)
+        self.assertEqual(_norm_date_int(pd.Timestamp("2025-01-02 09:30")), 20250102)
+        self.assertEqual(_norm_date_int(datetime.datetime(2025, 1, 2, 15, 0)), 20250102)
+        for bad in (None, 0, True, False, float("nan"), "20240230", "nan", "", "N/A"):
+            self.assertIsNone(_norm_date_int(bad), msg=repr(bad))
+
+    def test_get_factors_for_batch_reraises_with_exc_info(self) -> None:
+        client = GalaxyDataClient()
+        client._base = mock.Mock()
+        client._base.get_backward_factor.side_effect = RuntimeError("factor boom")
+        with self.assertLogs("ashare.galaxy_data", level="ERROR") as cm:
+            with self.assertRaisesRegex(RuntimeError, "factor boom"):
+                client._get_factors_for_batch(["600519.SH"], "/tmp/info")
+        self.assertEqual(client._factor_cache, {})
+        errors = [rec for rec in cm.records if rec.levelname == "ERROR"]
+        self.assertTrue(errors)
+        self.assertIsNotNone(errors[0].exc_info)
+        self.assertTrue(any("traceback" in line.lower() or "RuntimeError" in line
+                            for line in cm.output), cm.output)
+
+    def test_sync_daily_missing_status_does_not_guess_st_or_pre_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "status.sqlite")
+            try:
+                # A stale current name containing "ST" must never drive historical ST flags.
+                cache.upsert_stock_meta([{
+                    "code": "600519.SH", "name": "ST茅台", "industry_code": "",
+                    "industry_name": "", "list_date": 20010827,
+                }])
+                client = self._mock_sync_client(tmp)
+                day_df = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 10.2,
+                     "high": 10.8, "low": 10.0, "close": 10.6,
+                     "volume": 1200, "amount": 12000},
+                ])
+                client._market.query_kline.return_value = {"600519.SH": day_df}
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0, 1.0]}, index=[20250102, 20250103])
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                self.assertEqual(
+                    client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250103), 2)
+                row = cache.get_cross_section(20250102).iloc[0]
+                # 历史状态未知时必须写 NULL，绝不伪造非 ST（0）。
+                self.assertTrue(pd.isna(row["is_st"]))
+                # No fabricated stale pre_close / limit prices.
+                self.assertTrue(pd.isna(row["pre_close"]))
+                self.assertTrue(pd.isna(row["high_limited"]))
+                self.assertTrue(pd.isna(row["low_limited"]))
+                self.assertAlmostEqual(float(row["adj_factor"]), 1.0)
+
+                # 历史已知 ST=1 后再次同步仍缺状态：NULL 必须由 COALESCE 保留 1。
+                cache.upsert_daily_bars([{
+                    "code": "600519.SH", "trade_date": 20250102,
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000.0, "amount": 10000.0, "adj_factor": 1.0,
+                    "is_st": 1,
+                }])
+                self.assertEqual(
+                    client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250103), 2)
+                row_resync = cache.get_cross_section(20250102).iloc[0]
+                self.assertEqual(int(row_resync["is_st"]), 1)
+            finally:
+                cache.close()
+
+    def test_sync_daily_missing_factor_blocks_write_and_preserves_old_factor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "factor.sqlite")
+            try:
+                cache.upsert_daily_bars([{
+                    "code": "600519.SH", "trade_date": 20250102,
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000.0, "amount": 10000.0, "adj_factor": 3.0,
+                }])
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                ])}
+                # Factor service returns nothing: the whole batch must be blocked
+                # before any row is written (no adj_factor=None into the new day).
+                client._base.get_backward_factor.return_value = pd.DataFrame()
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                with self.assertRaisesRegex(
+                    FactorDataUnavailable, "no non-empty positive finite factor"
+                ):
+                    client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250102)
+                row = cache.get_cross_section(20250102).iloc[0]
+                self.assertAlmostEqual(float(row["adj_factor"]), 3.0)
+                # No duplicate/new row was inserted by the failed sync.
+                self.assertEqual(len(cache.get_cross_section(20250102)), 1)
+            finally:
+                cache.close()
+
+    def test_sync_daily_empty_factor_on_new_ex_date_prevents_fake_minus_50pct(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "exdiv.sqlite")
+            try:
+                old_d, new_d = 20250102, 20250103
+                cache.upsert_calendar([old_d, new_d])
+                # Existing history carries the pre-ex-date factor 2.0.
+                cache.upsert_daily_bars([{
+                    "code": "600519.SH", "trade_date": old_d,
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000.0, "amount": 10000.0,
+                    "adj_factor": 2.0, "pre_close": 10.0,
+                    "high_limited": 11.0, "low_limited": 9.0, "is_st": 0,
+                }])
+
+                client = self._mock_sync_client(tmp)
+                # New ex-dividend day: raw price halves (10.2 -> 5.1), factor must
+                # become 1.0.  An empty factor response cannot provide it.
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.5, "low": 9.8, "close": 10.2,
+                     "volume": 1000, "amount": 10000},
+                    {"kline_time": datetime.datetime(2025, 1, 3), "open": 5.1,
+                     "high": 5.25, "low": 5.05, "close": 5.15,
+                     "volume": 1200, "amount": 6000},
+                ])}
+                client._base.get_backward_factor.return_value = pd.DataFrame()
+                client._info.get_history_stock_status.side_effect = RuntimeError("status down")
+
+                with self.assertRaises(FactorDataUnavailable):
+                    client.sync_daily_bars(cache, ["600519.SH"], old_d, new_d)
+
+                # The new day must not be written at all: writing adj_factor=NULL
+                # would make the read side forward-fill 2.0 and fake a -50% crash.
+                self.assertTrue(cache.get_cross_section(new_d).empty)
+                old_row = cache.get_cross_section(old_d).iloc[0]
+                self.assertAlmostEqual(float(old_row["adj_factor"]), 2.0)
+                fwd = cache.get_forward_daily_returns(
+                    "600519.SH", old_d, horizons=(1,))
+                self.assertIsNone(fwd["ret_1d"])
+                self.assertEqual(fwd["date_1d"], new_d)
+            finally:
+                cache.close()
+
+    def test_get_factors_for_batch_blocks_missing_code_column(self) -> None:
+        client = self._mock_sync_client(".")
+        client._base.get_backward_factor.return_value = pd.DataFrame(
+            {"600519.SH": [1.0]}, index=[20250102])
+        with self.assertRaisesRegex(FactorDataUnavailable, "000001.SZ"):
+            client._get_factors_for_batch(["600519.SH", "000001.SZ"], ".")
+        self.assertIn("600519.SH", client._factor_cache)
+
+    def test_sync_daily_st_status_uses_limit_rate_st(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "st.sqlite")
+            try:
+                client = self._mock_sync_client(tmp)
+                client._market.query_kline.return_value = {"600519.SH": pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2), "open": 10.0,
+                     "high": 10.4, "low": 9.6, "close": 10.0,
+                     "volume": 1000, "amount": 10000},
+                ])}
+                client._base.get_backward_factor.return_value = pd.DataFrame(
+                    {"600519.SH": [1.0]}, index=[20250102])
+                client._info.get_history_stock_status.return_value = pd.DataFrame([{
+                    "MARKET_CODE": "600519.SH", "TRADE_DATE": 20250102,
+                    "IS_ST_SEC": 1, "IS_SUSP_SEC": 0,
+                    "PRECLOSE": 10.0, "HIGH_LIMITED": 0.0, "LOW_LIMITED": 0.0,
+                }])
+
+                client.sync_daily_bars(cache, ["600519.SH"], 20250102, 20250102)
+                row = cache.get_cross_section(20250102).iloc[0]
+                self.assertEqual(int(row["is_st"]), 1)
+                self.assertAlmostEqual(float(row["high_limited"]), 10.5, places=6)
+                self.assertAlmostEqual(float(row["low_limited"]), 9.5, places=6)
+            finally:
+                cache.close()
+
+    def test_ensure_60m_bars_rechecks_coverage_after_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AShareCache(Path(tmp) / "recheck.sqlite")
+            try:
+                cache.upsert_calendar([20250102])
+                cache.upsert_daily_bars(_make_daily_records("600519.SH", [20250102], [10.0]))
+                client = self._mock_sync_client(tmp)
+                partial = pd.DataFrame([
+                    {"kline_time": datetime.datetime(2025, 1, 2, 10, 30),
+                     "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+                     "volume": 100, "amount": 1000},
+                    {"kline_time": datetime.datetime(2025, 1, 2, 11, 30),
+                     "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2,
+                     "volume": 100, "amount": 1000},
+                    {"kline_time": datetime.datetime(2025, 1, 2, 15, 0),
+                     "open": 10.2, "high": 10.4, "low": 10.1, "close": 10.3,
+                     "volume": 100, "amount": 1000},
+                ])
+                client._market.query_kline.return_value = {"600519.SH": partial}
+                with self.assertRaisesRegex(RuntimeError, "coverage"):
+                    client.ensure_60m_bars(cache, "600519.SH", 20250102, 20250102)
+
+                client._market.query_kline.return_value = {}
+                with self.assertRaisesRegex(RuntimeError, "no 60m bars"):
+                    client.ensure_60m_bars(cache, "600519.SH", 20250102, 20250102)
+            finally:
+                cache.close()
+
+    def test_main_returns_nonzero_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [
+                "--mode", "pilot", "--db", str(Path(tmp) / "main_fail.sqlite"),
+                "--start", "20250101", "--end", "20250103",
+            ]
+            with mock.patch.object(GD, "GalaxyDataClient",
+                                   side_effect=RuntimeError("login down")):
+                with self.assertLogs("ashare.galaxy_data", level="ERROR") as cm:
+                    rc = GD.main(argv)
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("login down" in line or "Galaxy sync failed" in line
+                                for line in cm.output), cm.output)
 
 
 class TestAnonymizer(unittest.TestCase):

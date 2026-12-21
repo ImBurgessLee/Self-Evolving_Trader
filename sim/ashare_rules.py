@@ -164,7 +164,13 @@ class AShareRules:
     min_gap_fill_rr: float = 0.5
 
     def __init__(self, *, min_gap_fill_rr: float = 0.5):
-        self.min_gap_fill_rr = float(min_gap_fill_rr)
+        try:
+            rr = float(min_gap_fill_rr)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("min_gap_fill_rr 必须为有限非负数") from exc
+        if not math.isfinite(rr) or rr < 0:
+            raise ValueError("min_gap_fill_rr 必须为有限非负数")
+        self.min_gap_fill_rr = rr
 
     def _gap_invalidation_reason(self, order, bar_open: float) -> str:
         """开盘跳空后挂单是否已失去风控意义；返回撤单原因，空串表示仍有效。
@@ -229,6 +235,37 @@ class AShareRules:
                     return True, "一字涨停无法买入"
             if float(order.entry) > hi_lim + 1e-6:
                 return True, "挂单价超过涨停价"
+        else:
+            # 平价一字板 + 缺涨停价 + 缺昨收：无法证明不是一字涨停，fail-closed。
+            bar_open = _get_float(bar, "open")
+            bar_high = _get_float(bar, "high")
+            bar_low = _get_float(bar, "low")
+            bar_close = _get_float(bar, "close")
+            if all(v is not None for v in (bar_open, bar_high, bar_low, bar_close)):
+                flat = (
+                    abs(bar_open - bar_high) < 1e-6
+                    and abs(bar_high - bar_low) < 1e-6
+                    and abs(bar_low - bar_close) < 1e-6
+                )
+                pre_close = _get_float(bar, "pre_close")
+                if flat:
+                    if pre_close is None or pre_close <= 0.0:
+                        return True, "平价一字板且缺涨停价/昨收，无法证明可买入"
+                    # 有昨收也不代表安全：平价且接近涨停价仍是买不进的一字板。
+                    # ST 主板 5% 涨停、普通主板 10% 涨停，统一留 0.5% 容差。
+                    gain = bar_close / pre_close - 1.0
+                    is_st_raw = _get_field(bar, "is_st", False)
+                    try:
+                        if isinstance(is_st_raw, str):
+                            is_st = is_st_raw.strip().lower() in ("1", "1.0", "true")
+                        else:
+                            st_val = float(is_st_raw)
+                            is_st = math.isfinite(st_val) and st_val != 0.0
+                    except (TypeError, ValueError, OverflowError):
+                        is_st = False
+                    threshold = 0.045 if is_st else 0.095
+                    if gain >= threshold:
+                        return True, "疑似一字涨停无法买入"
         return False, ""
 
     def is_sell_blocked(self, bar: Any) -> tuple[bool, str]:
@@ -245,6 +282,21 @@ class AShareRules:
             if bar_open is not None and bar_high is not None:
                 if bar_open <= lo_lim + 1e-6 and bar_high <= lo_lim + 1e-6:
                     return True, "跌停无法卖出"
+        return False, ""
+
+    def is_close_sell_blocked(self, bar: Any) -> tuple[bool, str]:
+        """收盘时刻是否无法卖出（跌停封死/停牌/行情无效）。
+
+        与 ``is_sell_blocked`` 的区别：只要收盘价已经贴住跌停价，即使盘中曾打开，
+        收盘集合竞价也无法按当前收盘价卖出，应顺延到下一可成交 K 线。
+        """
+        blocked, _reason = self.is_sell_blocked(bar)
+        if blocked:
+            return True, "收盘跌停无法卖出"
+        lo_lim = _get_limit_down(bar)
+        close_px = _get_float(bar, "close")
+        if lo_lim is not None and close_px is not None and close_px <= lo_lim + 1e-6:
+            return True, "收盘跌停无法卖出"
         return False, ""
 
     def fill_price(self, order, bar: Any) -> float | None:

@@ -44,6 +44,10 @@ SELL_STAMP_DUTY_BPS: float = 5.0
 TRANSFER_FEE_BPS: float = 0.1
 SLIPPAGE_BPS: float = 5.0
 LIMIT_RATE_MAIN: float = 0.10
+LIMIT_RATE_ST: float = 0.05
+
+# 跳空开盘成交后的实际 TP1 盈亏比下限：低于该值说明挂单已被跳空毁掉。
+MIN_GAP_FILL_RR: float = 0.5
 
 # Regime / cycle taxonomies
 CYCLES: list[str] = ["极速上涨", "极速下跌", "上涨通道", "下跌通道", "震荡区间"]

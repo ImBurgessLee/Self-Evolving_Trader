@@ -29,6 +29,8 @@ except ImportError:
 from starlette.testclient import TestClient
 
 from ashare.server import app
+from ashare import config as ashare_config
+from ashare import server as ashare_server
 from web import ashare_routes as routes
 
 # 临时目录必须放在工作区内：部分受限环境禁止在系统 %TEMP% 建目录。
@@ -379,6 +381,12 @@ class TestAShareAPI(unittest.TestCase):
         self.tc_dir.mkdir(parents=True)
         self.sc_dir.mkdir(parents=True)
         self.cache_dir.mkdir(parents=True)
+        self.default_dirs = {
+            "EPISODES_DIR": routes.EPISODES_DIR,
+            "TRADING_CARDS_DIR": routes.TRADING_CARDS_DIR,
+            "SELECTION_CARDS_DIR": routes.SELECTION_CARDS_DIR,
+            "CACHE_DB": routes.CACHE_DB,
+        }
 
         # Seed episodes
         ep_train = _sample_episode("ep_train_01", "train", 20240315, 1.2, 0.03)
@@ -404,7 +412,7 @@ class TestAShareAPI(unittest.TestCase):
             mock.patch.object(routes, "EPISODES_DIR", self.ep_dir),
             mock.patch.object(routes, "TRADING_CARDS_DIR", self.tc_dir),
             mock.patch.object(routes, "SELECTION_CARDS_DIR", self.sc_dir),
-            mock.patch.object(routes, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(routes, "CACHE_DB", self.cache_dir / "ashare_cache.sqlite"),
         ]
         for p in self.patches:
             p.start()
@@ -438,7 +446,8 @@ class TestAShareAPI(unittest.TestCase):
     def test_ashare_page_uses_v5_and_exposes_view_mode_toggle(self):
         res = self.client.get("/ashare")
         self.assertEqual(res.status_code, 200)
-        self.assertIn("/static/ashare.js?v=5", res.text)
+        self.assertIn("/static/ashare.js?v=6", res.text)
+        self.assertNotIn("/static/ashare.js?v=5", res.text)
         self.assertNotIn("/static/ashare.js?v=4", res.text)
         self.assertNotIn("/static/ashare.js?v=3", res.text)
         self.assertNotIn("/static/ashare.js?v=2", res.text)
@@ -671,6 +680,34 @@ class TestAShareAPI(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0], card)
 
+    def test_token_plan_base_on_load_and_save(self):
+        from sim import llm
+
+        base = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode"
+        config_file = Path(self.tmp.name) / "model.json"
+        config = {"base": base, "model": "demo", "key": "test-key"}
+        config_file.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.multiple(llm, _CFG_FILE=config_file, OVERRIDE_BASE="",
+                                 OVERRIDE_MODEL="", OVERRIDE_KEY=""):
+            llm._load_overrides()
+            self.assertEqual(llm.model_config()["base"], base + "/v1")
+            for value in (base + "/v1", base + "/"):
+                response = self.client.post("/api/ashare/config", json={"base": value})
+                self.assertEqual(response.json()["config"]["base"], base + "/v1")
+                self.assertEqual(json.loads(config_file.read_text(encoding="utf-8")),
+                                 {**config, "base": base + "/v1"})
+
+            with mock.patch.object(llm.httpx, "post") as post:
+                post.return_value.status_code = 200
+                post.return_value.json.return_value = {"choices": [{"message": {"content": "{}"}}]}
+                llm.chat("system", "user")
+                self.assertEqual(post.call_args.args[0], base + "/v1/chat/completions")
+
+            other = "https://example.org/compatible-mode"
+            llm.set_overrides(base=other)
+            self.assertEqual(llm.model_config()["base"], other)
+            self.assertFalse(llm.model_config()["has_key"])
+
     def test_config_get_and_post(self):
         fake_state = {"base": "https://api.example.com/v1", "model": "demo-model", "key_mask": "sk-****1234", "has_key": True, "is_custom": True}
 
@@ -787,7 +824,8 @@ class TestAShareAPI(unittest.TestCase):
     def test_frontend_p1_14_causal_closure_gates_post_hoc(self):
         """P1-14：逐步因果模式必须在末步前彻底封闭事后信息（结局/R 拆分/路径标签/反事实/reaction/未来 trace）。"""
         html = (STATIC_DIR / "ashare.html").read_text(encoding="utf-8")
-        self.assertIn("/static/ashare.js?v=5", html)
+        self.assertIn("/static/ashare.js?v=6", html)
+        self.assertNotIn("/static/ashare.js?v=5", html)
         self.assertNotIn("/static/ashare.js?v=4", html)
         self.assertNotIn("/static/ashare.js?v=3", html)
 
@@ -923,11 +961,427 @@ class TestAShareAPI(unittest.TestCase):
         # 5/10/20 日收益只允许出现在 showPostHoc 分支内（不得重复渲染）。
         self.assertEqual(selection.count("5日收益"), 1)
 
+    def test_server_port_parser_warns_and_falls_back(self):
+        with self.assertLogs(ashare_server._LOGGER, level="WARNING") as captured:
+            for raw in ("abc", "8877.5", "-1", "0", "65536", ""):
+                self.assertEqual(ashare_server._parse_port(raw), 8877)
+        self.assertTrue(any("ASHARE_PORT" in line for line in captured.output))
+        self.assertEqual(ashare_server._parse_port(None), 8877)
+        self.assertEqual(ashare_server._parse_port(" 8899 "), 8899)
+        self.assertEqual(ashare_server._parse_port("1"), 1)
+        self.assertEqual(ashare_server._parse_port("65535"), 65535)
+
+    def test_default_storage_constants_come_from_ashare_config(self):
+        self.assertEqual(self.default_dirs["EPISODES_DIR"], ashare_config.EPISODES_DIR)
+        self.assertEqual(self.default_dirs["TRADING_CARDS_DIR"], ashare_config.CARDS_DIR)
+        self.assertEqual(self.default_dirs["SELECTION_CARDS_DIR"], ashare_config.SELECTION_CARDS_DIR)
+        self.assertEqual(self.default_dirs["CACHE_DB"], ashare_config.CACHE_DB)
+        source = (ROOT / "web" / "ashare_routes.py").read_text(encoding="utf-8")
+        self.assertIn("from ashare.config import", source)
+        self.assertNotIn("CACHE_DIR = ROOT", source)
+
+    def test_episode_summary_safe_calls_and_selection_backfill(self):
+        ep = _sample_episode("ep_backfill", "train", 20240601, 0.8, 0.02)
+        ep["meta"]["calls"] = "not-a-number"
+        for key in ("code", "name", "alias", "sector"):
+            ep["meta"].pop(key, None)
+        ep["meta"]["selection"] = {
+            "select": "S02",
+            "market_regime": "震荡偏强",
+            "candidates": [
+                {"alias": "S01", "code": "600000.SH", "name": "浦发银行", "sector": "银行"},
+                {"alias": "S02", "code": "000001.SZ", "name": "平安银行", "sector": "银行"},
+            ],
+        }
+        (self.ep_dir / "ep_backfill.json").write_text(json.dumps(ep, ensure_ascii=False), encoding="utf-8")
+
+        res = self.client.get("/api/ashare/episodes?split=train")
+        self.assertEqual(res.status_code, 200)
+        row = next(r for r in res.json()["episodes"] if r["episode_id"] == "ep_backfill")
+        self.assertEqual(row["calls"], 0)
+        self.assertEqual(row["alias"], "S02")
+        self.assertEqual(row["code"], "000001.SZ")
+        self.assertEqual(row["name"], "平安银行")
+        self.assertEqual(row["sector"], "银行")
+        self.assertEqual(row["market_regime"], "震荡偏强")
+
+    def test_read_jsonl_tolerates_unicode_error(self):
+        bad = self.sc_dir / "bad_encoding.jsonl"
+        bad.write_bytes(b"\xff\xfe\x00broken\n")
+        self.assertEqual(routes._read_jsonl(bad), [])
+        res = self.client.get("/api/ashare/cards?kind=selection&group=震荡偏强")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["total"], 3)
+
+    def test_cache_stats_keeps_path_and_explicit_error_on_sqlite_failure(self):
+        bad_db = self.cache_dir / "ashare_cache.sqlite"
+        bad_db.write_bytes(b"not a sqlite database")
+        with mock.patch.object(routes, "CACHE_DB", bad_db), \
+                mock.patch("ashare.cache.AShareCache", side_effect=RuntimeError("sqlite boom")):
+            stats = routes._cache_stats()
+        self.assertFalse(stats["available"])
+        self.assertEqual(stats["path"], str(bad_db))
+        self.assertIn("sqlite boom", stats["error"])
+        self.assertNotIn("data\\ashare", stats["path"])
+
+    def test_run_thread_start_failure_rolls_back_running_state(self):
+        saved = {k: (list(v) if isinstance(v, list) else v) for k, v in routes._JOB_STATE.items()}
+        saved_stop = routes._STOP_EVENT
+        saved_live = routes._LIVE_EPISODE
+        self.addCleanup(lambda: (routes._JOB_STATE.update(saved),
+                                 setattr(routes, "_STOP_EVENT", saved_stop),
+                                 setattr(routes, "_LIVE_EPISODE", saved_live)))
+        routes._JOB_STATE["running"] = False
+        class _FailingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("cannot start")
+
+        with mock.patch.object(routes.threading, "Thread", _FailingThread):
+            res = routes.api_ashare_run(routes.RunRequest(
+                split="train", episodes=1, decider="dummy", seed=42,
+            ))
+        self.assertEqual(res.status_code, 500)
+        body = json.loads(res.body)
+        self.assertFalse(body["ok"])
+        self.assertIn("cannot start", body["error"])
+        snap = routes._job_snapshot()
+        self.assertFalse(snap["running"])
+        self.assertEqual(snap["stage"], "error")
+        self.assertIn("cannot start", snap["error"])
+        self.assertIsNone(routes._STOP_EVENT)
+
+    def test_overview_merges_summary_json_metrics(self):
+        summary = {
+            "overall": {
+                "traded": 4, "entry_rate": 0.5, "unsellable_deferred": 2,
+                "avg_excess_5d": 1.25,
+            },
+            "train": {"traded": 3, "entry_rate": 0.75, "unsellable_deferred": 1, "avg_excess_5d": 1.5},
+            "test": {"traded": 1, "entry_rate": 0.25, "unsellable_deferred": 1, "avg_excess_5d": -0.5},
+            "by_decider": {"ai": {"episodes": 4, "win_rate": 0.5, "avg_net_R": 0.3}},
+            "ashare_environment_stats": [
+                {"decider": "ai", "split": "train", "cycle": "上涨通道", "action": "place_limit",
+                 "count": 3, "win_rate": 0.66, "mean_net_R": 0.4},
+            ],
+            "entry_rate": 0.5,
+            "traded": 4,
+            "unsellable_deferred": 2,
+        }
+        (self.ep_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        res = self.client.get("/api/ashare/overview")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["by_decider"]["ai"]["episodes"], 4)
+        self.assertEqual(data["ashare_environment_stats"][0]["cycle"], "上涨通道")
+        self.assertEqual(data["entry_rate"], 0.5)
+        self.assertEqual(data["traded"], 4)
+        self.assertEqual(data["unsellable_deferred"], 2)
+        self.assertEqual(data["total"]["avg_excess_5d"], 1.25)
+        self.assertEqual(data["train"]["traded"], 3)
+        self.assertEqual(data["test"]["unsellable_deferred"], 1)
+
+    def test_trading_cards_wl_uses_action_credit_and_fmt3_neutral(self):
+        cards = [
+            {"card_id": "legacy_win", "cycle": "强势上涨", "fmt": 2, "net_R": 1.0},
+            {"card_id": "legacy_loss", "cycle": "强势上涨", "fmt": 2, "net_R": -1.0},
+            {"card_id": "fmt3_no_credit", "cycle": "强势上涨", "fmt": 3, "net_R": 5.0, "result": {"R": 5.0}},
+            {"card_id": "fmt4_credit_win", "cycle": "强势上涨", "fmt": 4, "credit_R": 0.4, "net_R": -3.0},
+            {"card_id": "fmt4_cf_loss", "cycle": "强势上涨", "fmt": 4,
+             "counterfactual": {"delta_R": -0.2}, "net_R": 2.0},
+        ]
+        (self.tc_dir / "强势上涨.jsonl").write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in cards) + "\n", encoding="utf-8"
+        )
+        res = self.client.get("/api/ashare/cards?kind=trading&group=强势上涨")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        row = next(g for g in data["groups"] if g["name"] == "强势上涨")
+        self.assertEqual(row["total"], 5)
+        self.assertEqual(row["wins"], 2)
+        self.assertEqual(row["losses"], 2)
+        self.assertEqual(row["other"], 1)
+        # 未归因的 fmt>=3 卡绝不能因为整局净R为正而被误计为胜。
+        by_id = {c["card_id"]: c for c in data["cards"]}
+        self.assertIn("fmt3_no_credit", by_id)
+
+    def test_cards_group_all_and_source_split_filters(self):
+        cards = [
+            {"card_id": "ai_train", "cycle": "测试组", "source": "ai", "split": "train",
+             "fmt": 4, "credit_R": 0.5},
+            {"card_id": "dummy_test", "cycle": "测试组", "source": "dummy", "split": "test",
+             "fmt": 4, "credit_R": -0.3},
+            {"card_id": "ai_test_meta", "cycle": "测试组", "fmt": 4, "credit_R": 0.2,
+             "meta": {"decider": "ai", "split": "test"}},
+        ]
+        (self.tc_dir / "测试组.jsonl").write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in cards) + "\n", encoding="utf-8"
+        )
+        all_res = self.client.get("/api/ashare/cards?kind=trading&group=all&source=ai&split=test")
+        self.assertEqual(all_res.status_code, 200)
+        body = all_res.json()
+        self.assertEqual(body["group"], "全部")
+        self.assertEqual(body["source"], "ai")
+        self.assertEqual(body["split"], "test")
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["cards"][0]["card_id"], "ai_test_meta")
+
+        group_res = self.client.get("/api/ashare/cards?kind=trading&group=测试组&source=all&split=all")
+        self.assertEqual(group_res.json()["total"], 3)
+        ai_res = self.client.get("/api/ashare/cards?kind=trading&group=测试组&source=ai")
+        self.assertEqual(ai_res.json()["total"], 2)
+        bad = self.client.get("/api/ashare/cards?kind=trading&source=other")
+        self.assertEqual(bad.status_code, 400)
+        bad_split = self.client.get("/api/ashare/cards?kind=trading&split=other")
+        self.assertEqual(bad_split.status_code, 400)
+
+    def test_cards_archive_and_compress_log_readonly_routes(self):
+        archive_dir = self.tc_dir / "compressed_out"
+        archive_dir.mkdir(parents=True)
+        archived = [
+            {"card_id": "arc_1", "cycle": "上涨通道", "fmt": 4, "credit_R": 0.3,
+             "reason": "长" * 900},
+            {"card_id": "arc_2", "cycle": "上涨通道", "fmt": 4, "credit_R": -0.2,
+             "result": {"outcome": "sl_exit"}},
+        ]
+        (archive_dir / "上涨通道.jsonl").write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in archived) + "\n", encoding="utf-8"
+        )
+        log = {"cycle": "上涨通道", "source": "ai", "side": "正向", "kept": ["a"], "dropped": ["b"]}
+        (self.tc_dir / "_compress_log.jsonl").write_text(
+            json.dumps(log, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+        res = self.client.get("/api/ashare/cards/archive?kind=trading")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["groups"][0]["name"], "上涨通道")
+        by_id = {c["card_id"]: c for c in data["cards"]}
+        self.assertLessEqual(len(by_id["arc_1"]["reason"]), 700)
+        self.assertTrue(by_id["arc_1"]["reason"].endswith("…"))
+        self.assertEqual(by_id["arc_2"]["result"]["outcome"], "sl_exit")
+
+        log_res = self.client.get("/api/ashare/cards/compress-log?kind=trading")
+        self.assertEqual(log_res.status_code, 200)
+        log_data = log_res.json()
+        self.assertEqual(log_data["total"], 1)
+        self.assertEqual(log_data["logs"][0]["cycle"], "上涨通道")
+        self.assertEqual(self.client.get("/api/ashare/cards/archive?kind=bad").status_code, 400)
+        self.assertEqual(self.client.get("/api/ashare/cards/compress-log?kind=bad").status_code, 400)
+
+    def test_frontend_causal_result_toggle_and_quant_contracts(self):
+        html = (STATIC_DIR / "ashare.html").read_text(encoding="utf-8")
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        css = (STATIC_DIR / "ashare.css").read_text(encoding="utf-8")
+        for token in (
+            'id="showResultsToggle"', 'id="showResultsLabel"', 'id="reviewModeBanner"',
+            'data-subtab="archive"', 'data-subtab="compressLog"',
+            'data-view="causal"', 'data-view="full"',
+        ):
+            self.assertIn(token, html)
+        self.assertIn("复盘模式 · 含未来信息", html)
+
+        for token in (
+            'chartMode: "causal"',
+            'localStorage.removeItem("ashare_chart_mode")',
+            'typeof v === "boolean"',
+            'v.trim() === ""',
+            'curCloseT === null) ? []',
+            '[b.open, b.high, b.low, b.close].every(isNum)',
+            'mainChart.priceScale("right").width()',
+            'return 56;',
+            'state.cardSeq[kind]',
+            'cards/archive', 'cards/compress-log',
+            'c.result?.outcome || c.outcome',
+            'cards_text', 'attempts', 'rezone_traces',
+            'function isTruncatedTrace(text, limit = 3990)',
+            '11990',
+            'reverse_exit === true', 'side === "sell"',
+            'stepPostHocBtn',
+            'CYCLE_COLOR["极速上涨"] = p.up',
+            'EV_COLOR.tp1_partial = p.up',
+            'viewportAutoFollow',
+            'stepExtra(s).zone', 'upper_band', 'lower_band',
+            '挂单触发价', 'filled_at', 'realized_R', 'half_closed',
+            '概览加载失败', '读取模型配置失败',
+            'applyColorScheme();',
+        ):
+            self.assertIn(token, js, f"ashare.js 缺少新增契约片段: {token}")
+        self.assertNotIn('localStorage.setItem("ashare_chart_mode"', js)
+        self.assertNotIn('localStorage.getItem("ashare_chart_mode")', js)
+        self.assertIn("--tp: var(--up);", css)
+        self.assertIn("--ev-tp1: var(--up);", css)
+        self.assertIn(".review-mode-banner", css)
+
+    def test_frontend_step_zone_extra_has_priority_and_requires_positive(self):
+        """P1-7：extra.zone 优先于 decision，且 0/负数不得覆盖真实区间。"""
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        self.assertIn("function positivePrice(v)", js)
+        self.assertIn("return n > 0 ? n : null;", js)
+        # extra.zone 的有效值先落地，且只有缺失/<=0 时才允许回退 decision。
+        self.assertIn("zoneUpper = positivePrice(z.upper);", js)
+        self.assertIn("zoneLower = positivePrice(z.lower);", js)
+        self.assertIn("if (zoneUpper !== null) upper = zoneUpper;", js)
+        self.assertIn("if (zoneLower !== null) lower = zoneLower;", js)
+        self.assertIn("if (zoneUpper === null && decUpper !== null) upper = decUpper;", js)
+        self.assertIn("if (zoneLower === null && decLower !== null) lower = decLower;", js)
+        # 旧实现会让 decision/步骤顶层无条件覆盖 extra.zone（包括 0）。
+        self.assertNotIn("if (isNum(z.upper)) upper = Number(z.upper);", js)
+        self.assertNotIn("if (isNum(d.upper)) upper = Number(d.upper);", js)
+
+    def test_frontend_audit_rezone_traces_are_causally_gated(self):
+        """P2-rezone-gate：审计页不得在因果模式下展示未来 rezone trace。"""
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        for token in (
+            "function rezoneBarIndex(",
+            "function causalRezoneTraces(",
+            "if (revealPostHoc()) return rows;",
+            "return bi !== null && bi <= limit;",
+            "const rezoneTraces = causalRezoneTraces(allRezoneTraces, auditCurBarIdx);",
+            "rezoneHidden",
+            "meta.rezone_traces",
+        ):
+            self.assertIn(token, js, f"ashare.js 缺少因果 rezone 契约片段: {token}")
+        # 审计页不得再直接使用全量 rezone_traces 渲染。
+        self.assertNotIn(
+            "const rezoneTraces = Array.isArray(ep.meta?.rezone_traces)",
+            js,
+        )
+
     def test_start_script_honors_ashare_port(self):
         bat = (ROOT / "start_ashare.bat").read_text(encoding="utf-8")
         self.assertIn('if "%ASHARE_PORT%"=="" set "ASHARE_PORT=8877"', bat)
         self.assertIn("http://127.0.0.1:%ASHARE_PORT%/ashare", bat)
         self.assertNotIn("http://127.0.0.1:8877/ashare", bat)
+        self.assertIn('if "%ASHARE_PYTHON%"=="" set "ASHARE_PYTHON=', bat)
+        self.assertIn('set "PY=%ASHARE_PYTHON%"', bat)
+        self.assertIn('cd /d "%ROOT%"', bat)
+
+    def test_live_training_progress_endpoints_and_stop_flow(self):
+        import threading as _th
+
+        saved = {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in routes._JOB_STATE.items()
+        }
+        saved_live = routes._LIVE_EPISODE
+        saved_stop = routes._STOP_EVENT
+
+        def _restore():
+            routes._JOB_STATE.update(saved)
+            routes._LIVE_EPISODE = saved_live
+            routes._STOP_EVENT = saved_stop
+
+        self.addCleanup(_restore)
+
+        # 空闲时 /api/ashare/run/stop 返回 409
+        routes._JOB_STATE["running"] = False
+        idle_stop = self.client.post("/api/ashare/run/stop")
+        self.assertEqual(idle_stop.status_code, 409)
+
+        # 运行中通过 live_cb 推送实时进度与实时局，且支持安全停止
+        from ashare import backtest as ashare_bt
+
+        observed_stop_set = {"flag": False}
+        live_ep = _engine_shaped_episode("ashare_train_0001", "train", 20240315)
+        live_ep["meta"]["live"] = True
+
+        def fake_batch(split, episodes, decider="ai", seed=42, progress_cb=None, live_cb=None, stop_event=None):
+            if live_cb:
+                live_cb({
+                    "stage": "trading",
+                    "stage_label": "逐棒决策 · 第 2/24 棒 · place_limit",
+                    "episode_id": "ashare_train_0001",
+                    "as_of_date": 20240315,
+                    "symbol": "S07 · 600519.SH 贵州茅台 · 白酒",
+                    "cycle": "上涨通道",
+                    "step_count": 2,
+                    "bar_step": 2,
+                    "max_bars": 24,
+                    "last_action": "place_limit",
+                    "last_reason": "回踩EMA20企稳",
+                    "position_status": "half",
+                    "position_pct": 50,
+                    "position_summary": "持仓 50% · TP1已平半仓@104.00(+0.75R) · 浮盈+0.60R · 合计+1.35R",
+                    "position_t1_locked": False,
+                    "tp1_event_msg": "触及 TP1 104.00 自动平半仓(50%) @ 104.00，已锁 +0.75R",
+                    "calls": 3,
+                    "prompt_tokens": 1200,
+                    "completion_tokens": 300,
+                    "live_episode": live_ep,
+                })
+            # 模拟训练中点击停止按钮
+            stop_res = self.client.post("/api/ashare/run/stop")
+            self.assertEqual(stop_res.status_code, 200)
+            self.assertTrue(stop_res.json()["stop_requested"])
+            observed_stop_set["flag"] = bool(stop_event is not None and stop_event.is_set())
+            if progress_cb:
+                progress_cb({
+                    "done": 1, "target": episodes, "attempted": 1,
+                    "skipped": 0, "data_missing": 0,
+                    "episode_id": "ashare_train_0001", "as_of_date": 20240315,
+                    "symbol": "S07 贵州茅台", "cycle": "上涨通道",
+                    "outcome": "tp1_exit", "net_R": 1.235, "elapsed_sec": 3.5,
+                })
+            return {
+                "split": split, "decider": decider, "attempted": 1,
+                "completed": 1, "skipped": 0, "data_missing": 0,
+                "stopped": True, "calls": 3, "prompt_tokens": 1200,
+                "completion_tokens": 300, "cards_added_trading": 2,
+                "cards_added_selection": 1,
+                "episodes": [live_ep], "latest_episode": "ashare_train_0001",
+                "summary": {},
+            }
+
+        ev = _th.Event()
+        routes._JOB_STATE["running"] = True
+        routes._JOB_STATE["logs"] = []
+        routes._JOB_STATE["recent_results"] = []
+        routes._JOB_STATE["live_version"] = 0
+        routes._STOP_EVENT = ev
+
+        with mock.patch.object(ashare_bt, "run_backtest_batch", new=fake_batch):
+            routes._run_backtest_worker("bt_live_test", "train", 5, "ai", 42, ev)
+
+        self.assertTrue(observed_stop_set["flag"])
+        st = self.client.get("/api/ashare/run/status").json()
+        self.assertFalse(st["running"])
+        self.assertTrue(st["stopped"])
+        self.assertEqual(st["stage"], "stopped")
+        self.assertEqual(st["calls"], 3)
+        self.assertEqual(st["cards_added_trading"], 2)
+        self.assertEqual(st["cards_added_selection"], 1)
+        self.assertEqual(st["position_status"], "half")
+        self.assertEqual(st["position_pct"], 50)
+        self.assertIn("TP1已平半仓", st["position_summary"])
+        self.assertTrue(any("TP1平半仓" in line for line in st["logs"]))
+        self.assertEqual(len(st["recent_results"]), 1)
+        self.assertGreaterEqual(st["live_version"], 1)
+
+        live_resp = self.client.get("/api/ashare/run/live")
+        self.assertEqual(live_resp.status_code, 200)
+        live_data = live_resp.json()
+        self.assertEqual(live_data["episode_id"], "ashare_train_0001")
+        self.assertEqual(live_data["episode"]["episode_id"], "ashare_train_0001")
+
+    def test_frontend_exposes_live_training_progress_ui(self):
+        html = (STATIC_DIR / "ashare.html").read_text(encoding="utf-8")
+        js = (STATIC_DIR / "ashare.js").read_text(encoding="utf-8")
+        for tok in (
+            "id=\"liveTrainBar\"", "id=\"liveFollowBtn\"", "id=\"liveStopBtn\"",
+            "id=\"liveBatchBar\"", "id=\"liveStepBar\"", "id=\"livePositionBadge\"",
+        ):
+            self.assertIn(tok, html)
+        for tok in (
+            "/api/ashare/run/live", "/api/ashare/run/stop", "fetchLiveEpisode",
+            "renderLiveBanner", "stopRunJob", "computePositionSnapshot",
+            "legacyTp1StepIndex", "isReverseExitStep", "stepActionLabel",
+            "TP1 ✓已平50%", "剩余仓位", "反向平仓(突破)",
+        ):
+            self.assertIn(tok, js)
 
 
 if __name__ == "__main__":

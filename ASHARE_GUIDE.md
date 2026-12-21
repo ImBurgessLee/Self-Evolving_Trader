@@ -28,6 +28,12 @@
    - 选股经验卡：`knowledge/selection_cards/{市场环境}.jsonl`（严格 `end_trade_date < as_of_date` 且 `<= 20241231`，防未来函数）
 5. **动态当日视角前复权缓存**（`ashare/cache.py`）
    - 存于 `data/ashare_cache.sqlite`（已加入 `.gitignore`），除权因子按决策当日 `as_of_date` 锚定，后续分红送转不会篡改历史价格。
+   - 缓存元信息读取失败时 API 会保留真实 `path` 并返回明确 `error`，不再回退到不存在的 `data/ashare` 目录。
+
+6. **只读压缩审计**
+   - 交易卡：`knowledge/cards_ashare/compressed_out/*.jsonl` 与 `knowledge/cards_ashare/_compress_log.jsonl`
+   - 选股卡：`knowledge/selection_cards/compressed_out/*.jsonl` 与 `knowledge/selection_cards/_compress_log.jsonl`
+   - 对应只读 API：`GET /api/ashare/cards/archive?kind=trading|selection`、`GET /api/ashare/cards/compress-log?kind=trading|selection`
 
 ---
 
@@ -76,16 +82,17 @@ $env:PYTHONPATH = 'F:\量化思考学习和测试\galaxy_ui_lib'
 & 'F:\投资分析\venv\Scripts\python.exe' -m ashare.server
 ```
 
-然后访问 **http://127.0.0.1:8877/ashare**（可用环境变量 `ASHARE_PORT` 覆盖端口；默认避开 Windows 常见保留端口段 `7999–8798`）。
+然后访问 **http://127.0.0.1:8877/ashare**（可用环境变量 `ASHARE_PORT` 覆盖端口；非数字或越界 `1..65535` 会记录 warning 并安全回退 `8877`）。`start_ashare.bat` 支持用环境变量 `ASHARE_PYTHON` 覆盖 Python 解释器路径，并会先 `cd /d` 到仓库根目录再启动。
 
 界面功能：
 - **红涨绿跌 / 绿涨红跌** 一键切换
-- **真实股价 (¥) / AI 脱敏视角 (100 基准)** 一键切换（主图、均线、支撑阻力带、挂单线与右侧数值联动）
-- **60m 主图 + 1d 日线/成交量副图**（步进回放时严格隐藏未来日线，直观核验无未来函数）
-- **选股**：市场环境、申万行业强弱、20 只脱敏候选池对比、AI 选股理由与 5/10/20 日超额收益
-- **决策 / 持仓 / 时间线**：T+1 锁仓状态、涨跌停标记、毛 R / 成本 R（印花税+佣金+过户+滑点）/ 净 R、三重障碍 MFE/MAE、反事实 `ΔR`
-- **经验与审计**：交易经验卡（5 周期）、选股经验卡（4 市场环境）、每步原始 Prompt 与零泄露审计结果
-- **运行回测 & 模型配置**：可直接在界面里发起回测并实时查看进度，以及配置 LLM API URL / 模型名 / Key
+- **真实股价 (¥) / AI 脱敏视角 (100 基准)** 一键切换（主图、均线、支撑阻力带、挂单线、TP2 与右侧数值全图层联动；1d 副图价格轴同步 `¥`）
+- **60m 主图 + 1d 日线/成交量副图**（因果模式下严格隐藏未来 K 线/EMA/成交量，并按当前决策棒自动跟随视口；用户拖动/缩放后暂停抢回，切局重置）
+- **因果防剧透**：页面初始化与每次切局都强制回到「逐步因果」，全路径绝不写入 localStorage。局下拉默认只展示 `episode_id / 日期 / 别名 / 名称 / 周期`，工具栏「显示结果」开关（默认关闭）显式控制局列表 `net_R` 与 KPI 收益遮罩；手动切「全路径」才会展示醒目的「复盘模式 · 含未来信息」横幅。
+- **选股**：市场环境、申万行业强弱、20 只脱敏候选池对比、AI 选股理由与 5/10/20 日超额收益（事后收益仅在末步/全路径/显式查看时揭示）
+- **决策 / 持仓 / 时间线**：T+1 锁仓、涨跌停、成交价 `filled_at`、出场价 `exit`、`outcome`、`realized_R`、`half_closed`、挂单期「挂单触发价」、毛 R / 成本 R（印花税+佣金+过户+滑点）/ 净 R、三重障碍 MFE/MAE、反事实 `ΔR` 与 reaction；可按步显式查看当前已到达步骤的事后信息，无需切换全路径
+- **经验与审计**：交易卡 / 选股卡分组（含「全部」）与来源筛选（全部 / AI / Dummy），统一 W/L 口径（`fmt>=3` 无动作归因不误计胜负）；「归档卡」只读浏览 `compressed_out/*.jsonl`，「压缩日志」只读浏览 `_compress_log.jsonl`；概览合并 `summary.json` 的 `by_decider`、`ashare_environment_stats`、`entry_rate`、`traded`、`unsellable_deferred`、`avg_excess_5d`；Prompt 审计渲染 `cards_text`、`attempts` 与 `meta.rezone_traces`
+- **运行回测 & 模型配置**：可直接在界面里发起回测并实时查看进度，以及配置 LLM API URL / 模型名 / Key；`web/.model_cfg.json` 与运行时 override 隔离，Key 仅脱敏显示
 
 ### 4. 运行自动化测试
 

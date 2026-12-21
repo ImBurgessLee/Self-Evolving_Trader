@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/ashare.css?v=2" />
+  <link rel="stylesheet" href="/static/ashare.css?v=4" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -63,6 +63,11 @@
         <select id="episodeSelect" class="sel episode-sel" aria-label="选择回放局">
           <option value="">暂无回放局</option>
         </select>
+
+        <button type="button" id="showResultsToggle" class="pill-btn result-toggle" title="显式显示局列表净R与KPI结果（默认关闭，避免剧透）">
+          <span class="result-eye" aria-hidden="true">◌</span>
+          <span id="showResultsLabel">显示结果</span>
+        </button>
       </div>
 
       <div class="top-actions">
@@ -128,6 +133,49 @@
         <span class="kpi-label">选股经验卡</span>
         <div class="kpi-val" id="kpiSelectionCards">0</div>
         <div class="kpi-sub" id="kpiModelInfo">模型 —</div>
+      </div>
+    </section>
+
+    <!-- ============ 复盘模式（含未来信息）醒目横幅 ============ -->
+    <section id="reviewModeBanner" class="review-mode-banner" role="alert" hidden>
+      <span class="rm-tag">复盘模式 · 含未来信息</span>
+      <span class="rm-text">当前为「全路径」复盘视图：未来 K 线仅做暗化遮罩，事后结局与反事实可能提前可见。切回「逐步因果」即可恢复严格防剧透。</span>
+    </section>
+
+    <!-- ============ 实时训练进度条（AI 训练时自动浮现） ============ -->
+    <section id="liveTrainBar" class="panel live-train-bar" aria-label="实时训练进度" hidden>
+      <div class="live-row-top">
+        <div class="live-left-info">
+          <span class="live-pill running" id="liveStatePill">
+            <i class="live-dot"></i>
+            <span id="liveStateText">LIVE 训练中</span>
+          </span>
+          <span class="live-stage-badge" id="liveStageBadge">初始化</span>
+          <span class="live-pos-badge flat mono" id="livePositionBadge">空仓</span>
+          <span class="live-headline mono" id="liveEpisodeHeadline">等待启动...</span>
+        </div>
+        <div class="live-right-ctrl">
+          <span class="live-metrics mono" id="liveMetrics">0 / 0 局</span>
+          <button type="button" id="liveFollowBtn" class="pill-btn live-follow-btn active" title="开启后主图与侧边栏自动实时跟随当前正在训练的局">
+            ● 实时追踪中
+          </button>
+          <button type="button" id="liveLogsBtn" class="icon-btn" title="打开详细运行日志与批次记录">详情日志</button>
+          <button type="button" id="liveStopBtn" class="pill-btn live-stop-btn" title="完成当前步骤后安全停止训练">停止训练</button>
+          <button type="button" id="liveDismissBtn" class="modal-close" title="收起进度条" hidden>✕</button>
+        </div>
+      </div>
+      <div class="live-row-bot">
+        <div class="live-bars">
+          <div class="live-bar-item">
+            <span class="live-bar-lbl">批次进度 <b class="mono" id="liveBatchPct">0/0</b></span>
+            <div class="progress-track"><div class="progress-fill" id="liveBatchBar" style="width:0%"></div></div>
+          </div>
+          <div class="live-bar-item">
+            <span class="live-bar-lbl">本局进度 <b class="mono" id="liveStepPct">0/0</b></span>
+            <div class="progress-track"><div class="progress-fill live-step-fill" id="liveStepBar" style="width:0%"></div></div>
+          </div>
+        </div>
+        <div class="live-thought" id="liveThoughtText">等待 AI 输出...</div>
       </div>
     </section>
 
@@ -258,6 +306,8 @@
             <div class="subtab-bar">
               <button type="button" class="subtab-btn active" data-subtab="trading">交易卡</button>
               <button type="button" class="subtab-btn" data-subtab="selection">选股卡</button>
+              <button type="button" class="subtab-btn" data-subtab="archive">归档卡</button>
+              <button type="button" class="subtab-btn" data-subtab="compressLog">压缩日志</button>
               <button type="button" class="subtab-btn" data-subtab="prompt">防作弊审计</button>
             </div>
             <div id="auditSubContent" class="subtab-content"></div>
@@ -292,8 +342,8 @@
         <label class="field">
           <span>决策器 (Decider)</span>
           <select id="runDecider" class="sel">
+            <option value="ai" selected>AI（调用已配置大模型实盘训练）</option>
             <option value="dummy">Dummy（零成本演练 / 验证链路）</option>
-            <option value="ai">AI（调用已配置大模型）</option>
           </select>
         </label>
         <label class="field">
@@ -310,11 +360,14 @@
         <div class="progress-track">
           <div class="progress-fill" id="jobProgressBar" style="width:0%"></div>
         </div>
+        <div class="job-meta-row mono" id="jobMetaRow">阶段：空闲 · 调用 0 次 · Tokens 0 · 新增卡 0/0</div>
+        <div class="job-recent" id="jobRecentList" hidden></div>
         <div class="job-logs mono" id="jobLogs">等待启动任务...</div>
         <div id="jobErrorBox" class="job-error" hidden></div>
       </div>
     </div>
     <div class="modal-foot">
+      <button type="button" id="stopRunBtn" class="pill-btn live-stop-btn" hidden>停止训练</button>
       <button type="button" id="loadLatestBtn" class="icon-btn" hidden>加载最新局</button>
       <button type="button" class="icon-btn" data-close="runDialog">关闭</button>
       <button type="button" id="startRunBtn" class="primary-btn">开始运行</button>
@@ -355,6 +408,6 @@
   </dialog>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/ashare.js?v=5"></script>
+  <script src="/static/ashare.js?v=6"></script>
 </body>
 </html>

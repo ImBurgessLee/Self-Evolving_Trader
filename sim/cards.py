@@ -148,6 +148,10 @@ def _after_text(steps: list, idx: int, j: int, ep: dict) -> str:
         if "event" in s:
             if s["event"] == "rezone" and s.get("bar_index") is not None:
                 items.append(f"第{s['bar_index'] - j}根换区间")
+            elif s["event"] == "tp1_partial" and s.get("bar_index") is not None:
+                px = s.get("exit")
+                px_txt = f"@{px}" if px is not None else ""
+                items.append(f"第{s['bar_index'] - j}根TP1平半仓{px_txt}")
             continue
         d = s.get("decision") or {}
         a = d.get("action")

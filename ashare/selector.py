@@ -1,6 +1,7 @@
 """A 股主板匿名候选池构建、确定性选股器与 AI 选股器。"""
 from __future__ import annotations
 
+import logging
 import math
 import random
 from typing import Any
@@ -19,6 +20,8 @@ from .config import (
 )
 from .prompts import build_select_prompt
 
+_logger = logging.getLogger(__name__)
+
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
     if val is None:
@@ -28,6 +31,36 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
     return f if math.isfinite(f) else default
+
+
+def _finite_or_none(val: Any) -> float | None:
+    """Return a finite float or None (never silently coerce to 0.0)."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _amount_to_yuan(val: Any) -> float | None:
+    """Normalize an average-amount field to yuan.
+
+    A-share 20-day ADV is normally reported in yuan.  Some vendors ship it in
+    万元 (e.g. ``22000`` 万元 = 2.2 亿元) and legacy rows may use 亿元
+    (e.g. ``2.2`` 亿元 = 2.2 亿元).  Magnitude decides the source unit:
+    >=1e5 is already yuan, >500 is 万元, otherwise 亿元.  Non-positive /
+    non-finite values are always None.
+    """
+    f = _finite_or_none(val)
+    if f is None or f <= 0:
+        return None
+    if f >= 1e5:
+        return f
+    if f > 500:
+        return f * 1e4
+    return f * 1e8
 
 
 def _is_st_name(name: str) -> bool:
@@ -129,25 +162,32 @@ def _compute_row_metrics(row: pd.Series | dict, cache=None, as_of_date: int | No
         c_last = float(c.iloc[-1])
         if ret_5d is None:
             c_5 = float(c.iloc[-6] if len(c) >= 6 else c.iloc[0])
-            ret_5d = (c_last / c_5 - 1.0) * 100.0 if c_5 > 0 else 0.0
+            ret_5d = ((c_last / c_5 - 1.0) * 100.0
+                      if math.isfinite(c_last) and math.isfinite(c_5) and c_5 > 0
+                      else None)
         if ret_20d is None:
             c_20 = float(c.iloc[-21] if len(c) >= 21 else c.iloc[0])
-            ret_20d = (c_last / c_20 - 1.0) * 100.0 if c_20 > 0 else 0.0
+            ret_20d = ((c_last / c_20 - 1.0) * 100.0
+                       if math.isfinite(c_last) and math.isfinite(c_20) and c_20 > 0
+                       else None)
         if vol_ratio is None and vcol is not None:
             vs = pd.to_numeric(w[vcol], errors="coerce").dropna()
             if len(vs) >= 2:
                 base_v = float(vs.iloc[:-1].tail(20).mean())
-                vol_ratio = float(vs.iloc[-1]) / base_v if base_v > 0 else 1.0
+                vol_ratio = (
+                    float(vs.iloc[-1]) / base_v
+                    if math.isfinite(base_v) and base_v > 0 else None
+                )
         # 历史不足 20 日时保留 None：短历史/缺失历史绝不进入 ema20-pullback 切片。
         if dist_ema20_atr is None and window_len >= 20:
             ema20 = float(w["ema20"].iloc[-1]) if "ema20" in w.columns and pd.notna(w["ema20"].iloc[-1]) else float(c.ewm(span=20, adjust=False).mean().iloc[-1])
             tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
             atr = float(w["atr"].iloc[-1]) if "atr" in w.columns and pd.notna(w["atr"].iloc[-1]) else float(tr.tail(14).mean())
-            dist_ema20_atr = (c_last - ema20) / atr if atr > 0 else 0.0
+            dist_ema20_atr = (c_last - ema20) / atr if atr > 0 else None
         if close_pos_20d is None:
             hi20 = float(h.tail(20).max())
             lo20 = float(l.tail(20).min())
-            close_pos_20d = (c_last - lo20) / (hi20 - lo20) if hi20 > lo20 else 0.5
+            close_pos_20d = (c_last - lo20) / (hi20 - lo20) if hi20 > lo20 else None
 
     # 严格 20 日均额：只统计有限且严格为正的成交额；NaN/inf/0/负数既不算
     # 有效交易日，也绝不参与均值（否则 adv20 可能变成 inf 或负数）。
@@ -177,19 +217,14 @@ def _compute_row_metrics(row: pd.Series | dict, cache=None, as_of_date: int | No
         # 显式给的 20 日均额字段才可用；绝不再回落到单日 amount。
         explicit_amt = _get(["avg_amount_20d", "avg_amount", "amount_20d"])
         if explicit_amt is not None:
-            explicit_val = _safe_float(explicit_amt, 0.0)
-            if not math.isfinite(explicit_val) or explicit_val <= 0:
+            # ``avg_amount_20d`` is normalized to yuan first (元/万元/亿元).
+            explicit_yuan = _amount_to_yuan(explicit_amt)
+            if explicit_yuan is None:
                 avg_amt_val = None
                 avg_amount_yi = None
             else:
-                avg_amt_val = explicit_val
-                # 兼容元/万元/亿元：若量级大于 1e5 视作元，转换为亿元
-                if avg_amt_val > 1e5:
-                    avg_amount_yi = avg_amt_val / 1e8
-                elif avg_amt_val > 500:
-                    avg_amount_yi = avg_amt_val / 1e4
-                else:
-                    avg_amount_yi = avg_amt_val
+                avg_amt_val = explicit_yuan
+                avg_amount_yi = explicit_yuan / 1e8
         else:
             explicit_yi = None
             if "avg_amount_yi" in row:
@@ -212,13 +247,14 @@ def _compute_row_metrics(row: pd.Series | dict, cache=None, as_of_date: int | No
         "code": code,
         "name": name,
         "sector": sector,
-        "ret_5d": round(_safe_float(ret_5d, 0.0), 2),
-        "ret_20d": round(_safe_float(ret_20d, 0.0), 2),
-        "vol_ratio": round(_safe_float(vol_ratio, 1.0), 2),
-        "dist_ema20_atr": (round(float(dist_ema20_atr), 2) if dist_ema20_atr is not None else None),
+        # Missing momentum is NOT zero: keep None so the prompt can render "-".
+        "ret_5d": (round(float(ret_5d), 2) if _finite_or_none(ret_5d) is not None else None),
+        "ret_20d": (round(float(ret_20d), 2) if _finite_or_none(ret_20d) is not None else None),
+        "vol_ratio": (round(float(vol_ratio), 2) if _finite_or_none(vol_ratio) is not None else None),
+        "dist_ema20_atr": (round(float(dist_ema20_atr), 2) if _finite_or_none(dist_ema20_atr) is not None else None),
         "avg_amount_yi": (round(avg_amount_yi, 2) if avg_amount_yi is not None else None),
         "adv20_yi": (round(avg_amount_yi, 2) if avg_amount_yi is not None else None),
-        "close_pos_20d": round(_safe_float(close_pos_20d, 0.5), 3),
+        "close_pos_20d": (round(float(close_pos_20d), 3) if _finite_or_none(close_pos_20d) is not None else None),
         "raw_avg_amount": avg_amt_val,
         "valid_days": int(valid_days or 0),
     }
@@ -226,23 +262,28 @@ def _compute_row_metrics(row: pd.Series | dict, cache=None, as_of_date: int | No
 
 def _calc_list_days(row: pd.Series | dict, as_of_date: int | None) -> int | None:
     if "list_days" in row and row["list_days"] is not None:
-        if not (isinstance(row["list_days"], float) and math.isnan(row["list_days"])):
-            return int(row["list_days"])
+        raw_days = _finite_or_none(row["list_days"])
+        if raw_days is not None:
+            try:
+                return int(raw_days)
+            except (TypeError, ValueError, OverflowError):
+                pass
     ld = row.get("list_date")
     if ld is None or as_of_date is None:
         return None
-    if isinstance(ld, float) and math.isnan(ld):
+    ld_int = _finite_or_none(ld)
+    if ld_int is None:
         return None
     try:
         import datetime as _dt
-        lds = str(int(ld))
+        lds = str(int(ld_int))
         ads = str(int(as_of_date))
         if len(lds) == 8 and len(ads) == 8:
             d1 = _dt.date(int(lds[:4]), int(lds[4:6]), int(lds[6:8]))
             d2 = _dt.date(int(ads[:4]), int(ads[4:6]), int(ads[6:8]))
             # 粗略折算交易日（自然日 * 244 / 365）
             return max(0, int((d2 - d1).days * 244 / 365))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         pass
     return None
 
@@ -266,44 +307,90 @@ def _passes_hard_filters(row: pd.Series | dict, *, as_of_date: int | None = None
             if _safe_float(row[vcol], 0.0) <= 0:
                 return False
 
+    # A future list_date contradicts any stored list_days and is never tradable
+    # evidence.  This check must stay active even in the third, most-relaxed
+    # fallback (check_list_days=False): that fallback may only relax the listing
+    # DAY threshold, never skip future-list_date rejection.
+    if as_of_date is not None:
+        ld = _finite_or_none(row.get("list_date"))
+        try:
+            if ld is not None and int(ld) > int(as_of_date):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     if check_list_days:
         ldays = _calc_list_days(row, as_of_date)
-        if ldays is not None and ldays < MIN_LIST_DAYS:
+        # Fail closed: missing / zero / None / future list_date is not tradable
+        # evidence and must never pass the hard filter.
+        if ldays is None or ldays < MIN_LIST_DAYS:
             return False
 
     if check_amount:
         amt = None
         for acol in ("avg_amount_20d", "avg_amount", "amount_20d"):
             if acol in row and row[acol] is not None and not (isinstance(row[acol], float) and math.isnan(row[acol])):
-                amt = _safe_float(row[acol], 0.0)
+                amt = _finite_or_none(row[acol])
                 break
         if amt is None:
             # 无严格 20 日均额 -> 不放行（池子过小时由放宽档兜底）。
             return False
-        # MIN_AVG_AMOUNT 可能为元（如 1.5e8）或亿元（如 1.5）
+        # ``avg_amount_20d`` is normalized to yuan (万元 values are converted)
+        # before comparison; MIN_AVG_AMOUNT may be yuan (1.5e8) or 亿元 (1.5).
+        amt_yuan = _amount_to_yuan(amt)
+        if amt_yuan is None:
+            return False
         min_thr = float(MIN_AVG_AMOUNT)
-        if min_thr > 1e5 and amt < 500:
-            amt_cmp = amt * 1e8
+        if min_thr >= 1e4:
+            amt_cmp = amt_yuan
         else:
-            amt_cmp = amt
+            amt_cmp = amt_yuan / 1e8
         if amt_cmp < min_thr:
             return False
 
-    # 当日一字涨停过滤（兼容 limit_up 与 high_limited）
-    o = _safe_float(row.get("open"), -1.0)
-    l = _safe_float(row.get("low"), -1.0)
-    h = _safe_float(row.get("high"), -1.0)
-    hi_lim = row.get("limit_up")
-    if hi_lim is None or (isinstance(hi_lim, float) and math.isnan(hi_lim)):
-        hi_lim = row.get("high_limited")
-    if hi_lim is not None and not (isinstance(hi_lim, float) and math.isnan(hi_lim)):
-        hl = _safe_float(hi_lim, 0.0)
-        if hl > 0 and o >= hl - 1e-6 and l >= hl - 1e-6:
+    # 当日一字涨停过滤（兼容 limit_up / high_limited；<=0 视为缺失并回退
+    # 到截面 OHLC + pre_close 判定，避免 limit_up=0 时漏掉一字板）。
+    o = _finite_or_none(row.get("open"))
+    h = _finite_or_none(row.get("high"))
+    l = _finite_or_none(row.get("low"))
+    c = _finite_or_none(row.get("close"))
+    pre_close = _finite_or_none(row.get("pre_close"))
+    hi_lim = _finite_or_none(row.get("limit_up"))
+    if hi_lim is None or hi_lim <= 0:
+        hi_lim = _finite_or_none(row.get("high_limited"))
+
+    if hi_lim is not None and hi_lim > 0:
+        if (o is not None and l is not None
+                and o >= hi_lim - 1e-6 and l >= hi_lim - 1e-6):
             return False
-    else:
-        pct = _safe_float(row.get("pct_chg", row.get("ret_1d")), 0.0)
-        if pct >= 9.8 and o > 0 and abs(o - l) < 1e-6 and abs(h - l) < 1e-6:
-            return False
+
+    # One-word board fallback: open == high == low == close.
+    if all(v is not None for v in (o, h, l, c)):
+        one_word = (
+            abs(o - h) < 1e-6 and abs(h - l) < 1e-6
+            and abs(l - c) < 1e-6
+        )
+        if one_word:
+            # 平价一字板无法证明不是涨停板：limit_up/high_limited、pre_close、
+            # pct_chg 全部缺失时 fail-closed，绝不放行。
+            proven_non_limit = hi_lim is not None and hi_lim > 0
+            st_flag = is_st is True or _is_st_name(name)
+            limit = 0.045 if st_flag else 0.095
+            if pre_close is not None and pre_close > 0:
+                gain = c / pre_close - 1.0
+                if math.isfinite(gain) and gain >= limit - 1e-9:
+                    return False
+                proven_non_limit = True
+            pct = _finite_or_none(row.get("pct_chg", row.get("ret_1d")))
+            if pct is not None:
+                # Accept both fraction (0.099) and percent (9.9) vendor formats.
+                if abs(pct) <= 1.0:
+                    pct *= 100.0
+                if pct >= (4.5 if st_flag else 9.5):
+                    return False
+                proven_non_limit = True
+            if not proven_non_limit:
+                return False
 
     return True
 
@@ -347,7 +434,10 @@ def build_candidate_pool(cache, as_of_date: int, rng: random.Random,
                     adv_yuan = window_adv
         if adv_yuan is not None and valid_days >= 20:
             # 严格 20 日均额：有效交易日不足 20 天时绝不写入，避免单日均额冒名顶替。
-            r["avg_amount_20d"] = adv_yuan
+            # Window amount is already yuan; a sub-1e5 value would be
+            # misread as 万元 by ``_amount_to_yuan`` downstream, so mark it
+            # as unavailable instead of double-converting it.
+            r["avg_amount_20d"] = adv_yuan if adv_yuan >= 1e5 else 0.0
         r["valid_days"] = valid_days
 
     # 严格过滤 -> 若试点池过小则逐级放宽成交额与上市天数，绝不放宽主板/非ST/非停牌/非一字涨停
@@ -380,7 +470,12 @@ def build_candidate_pool(cache, as_of_date: int, rng: random.Random,
             continue
         try:
             ret_val = float(item.get("ret_20d"))
-            ret_pct = ret_val * 100.0 if math.isfinite(ret_val) else None
+            if not math.isfinite(ret_val):
+                ret_pct = None
+            elif abs(ret_val) <= 1.0:
+                ret_pct = ret_val * 100.0
+            else:
+                ret_pct = ret_val
         except (TypeError, ValueError):
             ret_pct = None
         sector_rank_map[key] = (int(rank), ret_pct)
@@ -393,7 +488,10 @@ def build_candidate_pool(cache, as_of_date: int, rng: random.Random,
     top_sectors = set()
     for item in ind_ranks[:max(3, len(ind_ranks) // 3)]:
         if isinstance(item, dict):
-            sec = item.get("sector") or item.get("industry") or item.get("name")
+            # ``get_industry_ranks`` returns ``name`` while other callers use
+            # ``sector`` / ``industry_name``; accept every documented key.
+            sec = (item.get("sector") or item.get("industry_name")
+                   or item.get("industry") or item.get("name"))
             if sec:
                 top_sectors.add(str(sec))
 
@@ -420,7 +518,9 @@ def build_candidate_pool(cache, as_of_date: int, rng: random.Random,
     # 切片 1：sector-leaders
     sec_leaders = sorted(
         (x for x in enriched if (not top_sectors or x["sector"] in top_sectors)),
-        key=lambda x: x["ret_20d"],
+        key=lambda x: (_finite_or_none(x.get("ret_20d"))
+                       if _finite_or_none(x.get("ret_20d")) is not None
+                       else float("-inf")),
         reverse=True,
     )
     _add_slice(sec_leaders, "sector-leaders", per_slice)
@@ -429,15 +529,19 @@ def build_candidate_pool(cache, as_of_date: int, rng: random.Random,
     pullbacks = sorted(
         (x for x in enriched
          if x.get("dist_ema20_atr") is not None
+         and x.get("ret_20d") is not None
          and x["ret_20d"] > -2.0
          and -1.2 <= x["dist_ema20_atr"] <= 1.2),
-        key=lambda x: (abs(x["dist_ema20_atr"]), -x["ret_20d"]),
+        key=lambda x: (abs(x["dist_ema20_atr"]), -float(x["ret_20d"])),
     )
     _add_slice(pullbacks, "ema20-pullback", per_slice)
 
     # 切片 3：volume-breakout
     breakouts = sorted(
-        (x for x in enriched if x["vol_ratio"] >= 1.2 and x["close_pos_20d"] >= 0.65),
+        (x for x in enriched
+         if x.get("vol_ratio") is not None
+         and x.get("close_pos_20d") is not None
+         and x["vol_ratio"] >= 1.2 and x["close_pos_20d"] >= 0.65),
         key=lambda x: (x["vol_ratio"], x["close_pos_20d"]),
         reverse=True,
     )
@@ -560,36 +664,64 @@ class AISelector:
         self.temperature = temperature
 
     def select(self, pool: dict, selection_cards_text: str = "") -> dict:
-        from sim import llm
-
-        cands = pool.get("candidates") or []
+        pool = pool if isinstance(pool, dict) else {}
+        cands = [
+            c for c in (pool.get("candidates") or []) if isinstance(c, dict)
+        ]
         regime = pool.get("market_regime") or (SELECTION_REGIMES[0] if SELECTION_REGIMES else "震荡轮动")
-        if not cands:
-            return {
+
+        def _skip(
+            thesis: str,
+            *,
+            audit: dict | None = None,
+            trace: dict | None = None,
+            usage: dict | None = None,
+        ) -> dict:
+            payload = {
                 "select": "skip",
                 "regime": regime,
-                "thesis": "候选池为空，跳过本局。",
-                "candidates_seen": 0,
-                "prompt_audit": {"ok": True, "leaks": []},
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0},
+                "thesis": thesis,
+                "candidates_seen": len(cands),
+                "prompt_audit": audit or {"ok": True, "leaks": []},
+                "usage": usage or {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0},
             }
+            if trace is not None:
+                payload["trace"] = trace
+                payload["model_regime_raw"] = None
+            return payload
 
-        safe_cands = _strip_candidates_for_prompt(cands)
-        safe_ctx = {
-            "market_regime": pool.get("market_regime", ""),
-            "market_summary": pool.get("market_summary", {}),
-            "industry_ranks": [
-                {
-                    # 申万一级板块真实名称允许进入提示词（绝不含股票代码/名称/日期）。
-                    "sector": item.get("sector") or item.get("industry_name")
-                    or item.get("industry") or item.get("name") or "",
-                    "ret_20d": item.get("ret_20d", item.get("ret", 0.0)),
-                }
-                for item in (pool.get("industry_ranks") or [])[:8]
-                if isinstance(item, dict)
-            ],
-        }
-        system, user = build_select_prompt(safe_ctx, safe_cands, selection_cards_text)
+        if not cands:
+            return _skip("候选池为空，跳过本局。")
+
+        try:
+            from sim import llm
+        except Exception as exc:
+            _logger.warning("AISelector: unable to import sim.llm: %s", exc)
+            return _skip(f"选股模型不可用，已跳过：{type(exc).__name__}")
+
+        safe_cands = _strip_candidates_for_prompt(
+            [c for c in cands if isinstance(c, dict)]
+        )
+        try:
+            safe_ctx = {
+                "market_regime": pool.get("market_regime", ""),
+                "market_summary": pool.get("market_summary", {}),
+                "industry_ranks": [
+                    {
+                        # 申万一级板块真实名称允许进入提示词（绝不含股票代码/名称/日期）。
+                        "sector": item.get("sector") or item.get("industry_name")
+                        or item.get("industry") or item.get("name") or "",
+                        "ret_20d": item.get("ret_20d", item.get("ret", 0.0)),
+                    }
+                    for item in (pool.get("industry_ranks") or [])[:8]
+                    if isinstance(item, dict)
+                ],
+            }
+            system, user = build_select_prompt(safe_ctx, safe_cands, selection_cards_text)
+        except Exception as exc:
+            _logger.warning("AISelector: prompt build failed: %s", exc, exc_info=True)
+            return _skip(f"选股提示词构建失败，已跳过：{type(exc).__name__}")
+
         f_codes = [str(c.get("code", "")).strip() for c in cands if c.get("code")]
         f_names = [str(c.get("name", "")).strip() for c in cands if c.get("name")]
         audit = _audit_prompt(system + "\n" + user, f_codes, f_names)
@@ -613,26 +745,62 @@ class AISelector:
                 },
             }
 
-        txt, usage = llm.chat(system, user, max_tokens=self.max_tokens, temperature=self.temperature)
-        d = llm.extract_json(txt)
+        txt = ""
+        usage: dict = {}
+        try:
+            txt, usage = llm.chat(
+                system, user,
+                max_tokens=self.max_tokens, temperature=self.temperature,
+            )
+            d = llm.extract_json(txt)
+            if not isinstance(d, dict):
+                raise ValueError("LLM JSON root is not an object")
+        except Exception as exc:
+            # A single model/parse failure must never abort a whole backtest run.
+            _logger.warning(
+                "AISelector: model call / JSON parse failed, skipping: %s: %s",
+                type(exc).__name__, exc,
+            )
+            return _skip(
+                f"选股模型调用或解析失败，已安全跳过：{type(exc).__name__}",
+                audit=audit,
+                trace={
+                    "phase": "select",
+                    "system": system[:4000],
+                    "user": user[:12000],
+                    "raw_output": str(txt or "")[:4000],
+                    "error": str(exc)[:500],
+                },
+            )
+
         sel = str(d.get("select", "skip")).strip()
-        valid_aliases = {c["alias"] for c in cands}
+        valid_aliases = {
+            str(c.get("alias")) for c in cands if isinstance(c, dict) and c.get("alias")
+        }
         if sel != "skip" and sel not in valid_aliases:
             sel = "skip"
-        rep_regime = str(d.get("regime", "")).strip()
+        rep_regime = str(d.get("regime") or "").strip()
         model_regime_raw = rep_regime
         if not rep_regime or (SELECTION_REGIMES and rep_regime not in SELECTION_REGIMES):
             rep_regime = regime
+        usage = usage if isinstance(usage, dict) else {}
+
+        def _usage_int(key: str) -> int:
+            try:
+                return int(usage.get(key, 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
         return {
             "select": sel,
             "regime": rep_regime or regime,
             "model_regime_raw": model_regime_raw,
-            "thesis": str(d.get("thesis", ""))[:500],
+            "thesis": str(d.get("thesis") or "")[:500],
             "candidates_seen": len(cands),
             "prompt_audit": audit,
             "usage": {
-                "prompt_tokens": int((usage or {}).get("prompt_tokens", 0)),
-                "completion_tokens": int((usage or {}).get("completion_tokens", 0)),
+                "prompt_tokens": _usage_int("prompt_tokens"),
+                "completion_tokens": _usage_int("completion_tokens"),
                 "calls": 1,
             },
             "trace": {

@@ -1,6 +1,8 @@
 """Thread-safe SQLite cache with dynamic point-in-time forward adjustment."""
 from __future__ import annotations
 
+import bisect
+import logging
 import math
 import sqlite3
 import threading
@@ -13,15 +15,25 @@ import pandas as pd
 from .calendar import date_hm_to_ts
 from .config import CACHE_DB, MAIN_INDICES, is_mainboard
 
+_LOG = logging.getLogger(__name__)
+
 _PRICE_COLS_DAILY = ("open", "high", "low", "close", "pre_close", "high_limited", "low_limited")
 
 
 def _wilder_atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     if df.empty:
         return pd.Series(dtype=float)
-    h, l, c = df["high"], df["low"], df["close"]
+    # 非正/NaN 价格行不得参与 TR：否则一次坏数据会污染整段 ATR。
+    work = df[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce").astype(float)
+    h, l, c = work["high"], work["low"], work["close"]
+    valid = (h > 0.0) & (l > 0.0) & (c > 0.0)
+    valid &= np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
+    h = h.where(valid)
+    l = l.where(valid)
+    c = c.where(valid)
     prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    tr = tr.where(valid)
     return tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
 
 
@@ -39,6 +51,15 @@ def _opt_float(val, default: float | None = None) -> float | None:
     except (TypeError, ValueError):
         return default
     return f if math.isfinite(f) else default
+
+
+def _positive_float_or_none(val) -> float | None:
+    """Missing/non-positive/non-finite values are stored as SQL NULL, never 0.0/1.0 sentinels."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
 
 
 def _opt_int(val, default: int | None = None) -> int | None:
@@ -219,11 +240,13 @@ class AShareCache:
                 _opt_float(r.get("close"), 0.0),
                 _opt_float(r.get("volume"), 0.0),
                 _opt_float(r.get("amount"), 0.0),
-                _opt_float(r.get("adj_factor"), 1.0),
-                _opt_float(r.get("pre_close"), 0.0),
-                _opt_float(r.get("high_limited"), 0.0),
-                _opt_float(r.get("low_limited"), 0.0),
-                _opt_int(r.get("is_st"), 0),
+                _positive_float_or_none(r.get("adj_factor")),
+                _positive_float_or_none(r.get("pre_close")),
+                _positive_float_or_none(r.get("high_limited")),
+                _positive_float_or_none(r.get("low_limited")),
+                # 未提供 is_st（None/NaN）时写 NULL，配合 ON CONFLICT COALESCE
+                # 保留历史 is_st=1，绝不用默认 0 擦除真实 ST 标记。
+                _opt_int(r.get("is_st"), None),
                 _opt_int(r.get("is_suspended"), 0),
             )
             for r in records
@@ -234,10 +257,23 @@ class AShareCache:
         with self._lock:
             self._conn.executemany(
                 """
-                INSERT OR REPLACE INTO daily_bars(
+                INSERT INTO daily_bars(
                     code, trade_date, open, high, low, close, volume, amount,
                     adj_factor, pre_close, high_limited, low_limited, is_st, is_suspended
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code, trade_date) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    amount = excluded.amount,
+                    adj_factor = COALESCE(excluded.adj_factor, daily_bars.adj_factor),
+                    pre_close = COALESCE(excluded.pre_close, daily_bars.pre_close),
+                    high_limited = COALESCE(excluded.high_limited, daily_bars.high_limited),
+                    low_limited = COALESCE(excluded.low_limited, daily_bars.low_limited),
+                    is_st = COALESCE(excluded.is_st, daily_bars.is_st),
+                    is_suspended = excluded.is_suspended
                 """,
                 rows,
             )
@@ -272,7 +308,17 @@ class AShareCache:
         ]
         if not rows:
             return 0
+        # 同一 (code, trade_date, slot) 只保留最后一条：AmazingData 偶发重复槽位，
+        # 若直接按 (code, ts) 写入会留下同槽两根 K 线，污染 60m 序列与覆盖检查。
+        dedup: dict[tuple[str, int, str], tuple] = {}
+        for row in rows:
+            dedup[(row[0], int(row[3]), str(row[4]))] = row
+        rows = list(dedup.values())
         with self._lock:
+            self._conn.executemany(
+                "DELETE FROM bars_60m WHERE code = ? AND trade_date = ? AND slot = ?",
+                list(dedup.keys()),
+            )
             self._conn.executemany(
                 """
                 INSERT OR REPLACE INTO bars_60m(
@@ -332,25 +378,67 @@ class AShareCache:
             return pd.DataFrame(columns=cols)
         return pd.DataFrame([tuple(r) for r in rows], columns=cols)
 
-    def _resolve_anchor_factor(self, code: str, as_of_date: int) -> float:
-        """Return adj_factor at as_of_date, or latest valid factor <= as_of_date (fallback 1.0).
-
-        Strictly never looks beyond as_of_date.
-        """
+    def _valid_factor_history(self, code: str, as_of_date: int) -> list[tuple[int, float]]:
+        """Valid positive finite factors at or before as_of_date, ascending."""
         with self._lock:
-            row = self._conn.execute(
+            rows = self._conn.execute(
                 """
-                SELECT adj_factor FROM daily_bars
+                SELECT trade_date, adj_factor FROM daily_bars
                 WHERE code = ? AND trade_date <= ? AND adj_factor IS NOT NULL AND adj_factor > 0
-                ORDER BY trade_date DESC
-                LIMIT 1
+                ORDER BY trade_date ASC
                 """,
                 (code, int(as_of_date)),
-            ).fetchone()
-        if row is None:
-            return 1.0
-        val = float(row[0])
-        return val if math.isfinite(val) and val > 0.0 else 1.0
+            ).fetchall()
+        history: list[tuple[int, float]] = []
+        for r in rows:
+            try:
+                td = int(r[0])
+                val = float(r[1])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(val) and val > 0.0:
+                history.append((td, val))
+        return history
+
+    def _resolve_anchor_factor(self, code: str, as_of_date: int) -> float:
+        """Return the latest valid adj_factor <= as_of_date.
+
+        Fail-closed: never silently substitutes 1.0 when the whole history has no
+        valid positive finite factor, otherwise unadjusted prices would look legit.
+        """
+        history = self._valid_factor_history(code, as_of_date)
+        if not history:
+            raise ValueError(
+                f"no valid adj_factor for {code} at or before {int(as_of_date)}")
+        return history[-1][1]
+
+    def _ratios_for_trade_dates(self, code: str, trade_dates, as_of_date: int) -> np.ndarray:
+        """Forward-fill the last valid factor <= each row's trade_date, then scale to anchor.
+
+        The anchor is always the latest valid factor <= ``as_of_date`` (no lookahead
+        into the valuation basis). Rows later than ``as_of_date`` are scaled onto that
+        basis using their own date's factor, which is required to compare prices across
+        a split (e.g. forward-return horizons).
+        """
+        anchor = self._resolve_anchor_factor(code, as_of_date)
+        tds: list[int] = []
+        for raw_td in trade_dates:
+            try:
+                tds.append(int(raw_td))
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"invalid trade_date {raw_td!r} for {code}") from None
+        fill_as_of = max([int(as_of_date)] + tds) if tds else int(as_of_date)
+        history = self._valid_factor_history(code, fill_as_of)
+        hist_dates = [td for td, _ in history]
+        hist_vals = [val for _, val in history]
+        ratios = np.empty(len(tds), dtype=float)
+        for i, td in enumerate(tds):
+            pos = bisect.bisect_right(hist_dates, td) - 1
+            if pos < 0:
+                raise ValueError(
+                    f"no valid adj_factor for {code} on or before {td}")
+            ratios[i] = hist_vals[pos] / anchor
+        return ratios
 
     @staticmethod
     def _compute_adj_ratio(adj_series: pd.Series, anchor_factor: float) -> np.ndarray:
@@ -358,8 +446,16 @@ class AShareCache:
             return np.ones(len(adj_series), dtype=float)
         arr = pd.to_numeric(adj_series, errors="coerce").to_numpy(dtype=float)
         valid = np.isfinite(arr) & (arr > 0.0)
+        # 缺失因子按 <= 当日的最后一个有效值前向填充（不默认 1.0）。
+        last = np.nan
+        filled = np.empty(len(arr), dtype=float)
+        for i, ok in enumerate(valid):
+            if ok:
+                last = arr[i]
+            filled[i] = last
         ratio = np.ones(len(arr), dtype=float)
-        ratio[valid] = arr[valid] / anchor_factor
+        good = np.isfinite(filled) & (filled > 0.0)
+        ratio[good] = filled[good] / anchor_factor
         return ratio
 
     # ---------- Public query methods ----------
@@ -449,8 +545,10 @@ class AShareCache:
                 df[col] = pd.Series(dtype=float)
             return df
 
-        anchor_factor = self._resolve_anchor_factor(code, as_of_date)
-        ratio = self._compute_adj_ratio(df["adj_factor"], anchor_factor)
+        # 按每一行的 <= trade_date 前向填充有效因子（可回看到窗口起点之前的历史因子），
+        # 整段窗口没有任何有效因子时 fail-closed 抛错，绝不默认 1.0。
+        ratio = self._ratios_for_trade_dates(
+            code, df["trade_date"].tolist(), int(as_of_date))
         for col in _PRICE_COLS_DAILY:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce") * ratio
@@ -500,8 +598,10 @@ class AShareCache:
                 df[col] = pd.Series(dtype=float)
             return df
 
-        anchor_factor = self._resolve_anchor_factor(code, as_of_date)
-        ratio = self._compute_adj_ratio(df["adj_factor"], anchor_factor)
+        # 与日线一致的逐行前向填充：窗口内缺失因子回看更早的有效因子；
+        # 整段窗口无有效因子时 fail-closed。
+        ratio = self._ratios_for_trade_dates(
+            code, df["trade_date"].tolist(), int(as_of_date))
         for col in _PRICE_COLS_DAILY:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce") * ratio
@@ -571,8 +671,20 @@ class AShareCache:
             (code, int(end_date), int(n_days)),
         )
         if df.empty:
+            _LOG.warning(
+                "index window %s is empty at or before %s", code, int(end_date))
             return df
-        return df.iloc[::-1].reset_index(drop=True)
+        out = df.iloc[::-1].reset_index(drop=True)
+        last_td = int(out["trade_date"].iloc[-1])
+        requested = int(end_date)
+        if last_td < requested:
+            behind = len(self.get_trading_dates(last_td + 1, requested))
+            _LOG.warning(
+                "index window %s is stale: latest trade_date %s < requested %s "
+                "(%d trading day(s) behind)",
+                code, last_td, requested, behind,
+            )
+        return out
 
     def get_industry_ranks(
         self,
@@ -605,10 +717,15 @@ class AShareCache:
             return pd.DataFrame(columns=["code", "name", "ret_5d", "ret_20d"])
 
         records: list[dict] = []
+        stale: list[tuple[str, int]] = []
         for ic in ind_codes:
             win = self.get_index_window(ic, td, n_days=need)
             if win.empty:
+                stale.append((ic, 0))
                 continue
+            last_td = int(win["trade_date"].iloc[-1])
+            if last_td < td:
+                stale.append((ic, last_td))
             closes = pd.to_numeric(win["close"], errors="coerce").to_numpy(dtype=float)
             last_c = closes[-1]
             ret_5d = np.nan
@@ -628,11 +745,29 @@ class AShareCache:
             )
         if not records:
             return pd.DataFrame(columns=["code", "name", "ret_5d", "ret_20d"])
+        if stale:
+            _LOG.warning(
+                "industry ranks at %s use stale index data for %d/%d codes: %s",
+                td, len(stale), len(ind_codes),
+                ", ".join(f"{c}@{d or 'empty'}" for c, d in stale[:5]),
+            )
         out = pd.DataFrame(records, columns=["code", "name", "ret_5d", "ret_20d"])
         return out.sort_values("ret_20d", ascending=False, na_position="last").reset_index(drop=True)
 
-    def has_60m_coverage(self, code: str, begin_date: int, end_date: int) -> bool:
-        """Return True iff every active day in [begin_date, end_date] has all 4 60m slots."""
+    def has_60m_coverage(
+        self,
+        code: str,
+        begin_date: int,
+        end_date: int,
+        trading_dates: Iterable[int] | None = None,
+    ) -> bool:
+        """Return True iff every active day in [begin_date, end_date] has exactly 4 slots.
+
+        ``trading_dates`` lets callers pass the intended trading calendar explicitly;
+        only dates inside [begin_date, end_date] are checked. Each day must contain
+        exactly the four canonical slots (09:30/10:30/13:00/14:00) with no duplicate
+        or extra slot rows, otherwise the data is not trustworthy.
+        """
         b = int(begin_date)
         e = int(end_date)
         if b > e:
@@ -655,22 +790,32 @@ class AShareCache:
                 (code, b, e),
             ).fetchall()
 
-        slots_by_date: dict[int, set[str]] = {}
+        slots_by_date: dict[int, list[str]] = {}
         for r in slot_rows:
-            slots_by_date.setdefault(int(r[0]), set()).add(str(r[1]))
+            slots_by_date.setdefault(int(r[0]), []).append(str(r[1]))
 
         canonical = {"09:30", "10:30", "13:00", "14:00"}
+
+        def _exact_day(day: int) -> bool:
+            vals = slots_by_date.get(day, [])
+            return len(vals) == 4 and set(vals) == canonical
+
+        if trading_dates is not None:
+            expected = sorted({int(d) for d in trading_dates if b <= int(d) <= e})
+            if not expected:
+                return False
+            return all(_exact_day(d) for d in expected)
         if daily_active_rows:
             # 只要求非停牌交易日；整段停牌 -> 无需 60m 数据（空集视为满足）。
             expected = [int(r[0]) for r in daily_active_rows if not int(r[1] or 0)]
-            return all(canonical.issubset(slots_by_date.get(d, set())) for d in expected)
+            return all(_exact_day(d) for d in expected)
         expected = list(self.get_trading_dates(b, e))
         if not expected:
             expected = sorted(slots_by_date)
         if not expected:
             return False
 
-        return all(canonical.issubset(slots_by_date.get(d, set())) for d in expected)
+        return all(_exact_day(d) for d in expected)
 
     def get_forward_daily_returns(
         self,

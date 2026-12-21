@@ -75,6 +75,28 @@ def _bar_limit_down(bar) -> float | None:
     return None
 
 
+def _strict_bool_flag(val) -> bool:
+    """严格解析 0/1、true/false 字符串；无法识别的非空值按不可执行 fail-closed。"""
+    if val is None:
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except (TypeError, ValueError):
+        return True
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return float(val) != 0.0
+    s = str(val).strip().lower()
+    if s in ("1", "1.0", "true", "yes", "y", "t"):
+        return True
+    if s in ("0", "0.0", "false", "no", "n", "f", ""):
+        return False
+    # 未知取值无法证明可成交 -> fail-closed。
+    return True
+
+
 def _bar_not_executable(bar) -> bool:
     """一字跌停或停牌无成交的 K 线无法卖出，不能作为可执行标签证据。"""
     # OHLC 缺失/NaN/非正 -> 无法证明成交，按不可执行处理（与 AShareRules 对齐）。
@@ -95,12 +117,8 @@ def _bar_not_executable(bar) -> bool:
             susp = bar["is_suspended"]
     except TypeError:
         susp = None
-    if susp is not None and pd.notna(susp):
-        try:
-            if bool(susp):
-                return True
-        except (TypeError, ValueError):
-            pass
+    if _strict_bool_flag(susp):
+        return True
     for col in ("volume", "tick_volume"):
         try:
             if col not in bar:
@@ -142,13 +160,16 @@ def compute_labels(ep: dict, df: pd.DataFrame, *, max_bar_index: int | None = No
     # 实盘里实时 K 线可能还没走到第 start+MAX_BARS 根，这时用"已有的最后一根"当时间障碍，
     # 不死等未来数据（回测里 df 足够长，min 不改变结果）。
     start_index = int(ep.get("start_index") or 0)
-    if max_bar_index is not None:
+    meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
+    is_ashare_t1 = bool(meta.get("ashare"))
+    if is_ashare_t1 and max_bar_index is not None:
+        # A 股 T+1 / 跌停顺延会让实际退场晚于 MAX_BARS：允许时间障碍延伸到真实退场棒。
+        end_bar = min(int(max_bar_index), len(df) - 1)
+    elif max_bar_index is not None:
         end_bar = min(start_index + C.MAX_BARS, int(max_bar_index), len(df) - 1)
     else:
         end_bar = min(start_index + C.MAX_BARS, len(df) - 1)
     seg = df.iloc[fill_bar + 1:end_bar + 1]
-    meta = ep.get("meta") if isinstance(ep.get("meta"), dict) else {}
-    is_ashare_t1 = bool(meta.get("ashare"))
     fill_trade_date = None
     if is_ashare_t1:
         if "trade_date" not in df.columns:
@@ -181,8 +202,19 @@ def compute_labels(ep: dict, df: pd.DataFrame, *, max_bar_index: int | None = No
     tb_label = "time"       # 默认走到时间障碍
     tb_bar = len(seg)
     for k, (_, bar) in enumerate(seg.iterrows(), start=1):
-        hi, lo = float(bar["high"]), float(bar["low"])
-        open_px = float(bar["open"])
+        try:
+            hi = float(bar["high"])
+            lo = float(bar["low"])
+            open_px = float(bar["open"])
+            close_px = float(bar["close"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # 坏 bar（None/对象/非数值）安全跳过，绝不让标签计算抛 TypeError。
+            continue
+        if not all(math.isfinite(v) for v in (hi, lo, open_px, close_px)):
+            continue
+        # 零价/负价是坏数据，不能当作真实极值：否则 low=0 会把 mae_R 污染成 -10R。
+        if hi <= 0.0 or lo <= 0.0 or open_px <= 0.0 or close_px <= 0.0:
+            continue
         # 浮盈浮亏：买单高点是最大浮盈、低点是最大浮亏；卖单相反
         up_R = r_of(hi) if side == "buy" else r_of(lo)
         dn_R = r_of(lo) if side == "buy" else r_of(hi)
@@ -194,17 +226,19 @@ def compute_labels(ep: dict, df: pd.DataFrame, *, max_bar_index: int | None = No
         if tb_label == "time":
             executable = not (is_ashare_t1 and _bar_not_executable(bar))
             if executable:
-                # 跳空开盘先判（开盘价已经越过障碍，盘中高低点不再有先后意义）。
-                if side == "buy":
-                    if open_px <= sl:
-                        tb_label, tb_bar = "sl", k
-                    elif open_px >= tp1:
-                        tb_label, tb_bar = "tp", k
-                else:
-                    if open_px >= sl:
-                        tb_label, tb_bar = "sl", k
-                    elif open_px <= tp1:
-                        tb_label, tb_bar = "tp", k
+                if is_ashare_t1:
+                    # 跳空开盘先判（开盘价已经越过障碍，盘中高低点不再有先后意义）。
+                    # 必须严格限定在 A 股 T+1 分支内，原版 market_rules=None 路径保持迁移前行为。
+                    if side == "buy":
+                        if open_px <= sl:
+                            tb_label, tb_bar = "sl", k
+                        elif open_px >= tp1:
+                            tb_label, tb_bar = "tp", k
+                    else:
+                        if open_px >= sl:
+                            tb_label, tb_bar = "sl", k
+                        elif open_px <= tp1:
+                            tb_label, tb_bar = "tp", k
                 if tb_label == "time":
                     hit_tp = (hi >= tp1) if side == "buy" else (lo <= tp1)
                     hit_sl = (lo <= sl) if side == "buy" else (hi >= sl)
@@ -215,8 +249,18 @@ def compute_labels(ep: dict, df: pd.DataFrame, *, max_bar_index: int | None = No
                     elif hit_sl:
                         tb_label, tb_bar = "sl", k
 
-    # 一直拿到时间障碍那一刻的 R（用局末收盘）
-    last_close = float(seg.iloc[-1]["close"])
+    # 一直拿到时间障碍那一刻的 R（用局末最后一个有效收盘价；坏 bar 跳过）。
+    last_close = None
+    for _, bar in seg.iloc[::-1].iterrows():
+        try:
+            close_px = float(bar["close"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(close_px) and close_px > 0.0:
+            last_close = close_px
+            break
+    if last_close is None:
+        return {}
     hold_to_time_R = r_of(last_close)
 
     out = {

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import inspect
 import math
+import numpy as np
 import pandas as pd
 from . import llm, prompt as P, config as C
 from .engine import ZonePlan, BarDecision, EpisodeState
@@ -130,7 +131,10 @@ class AIDecider:
 
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
         self._observe(warmup)
-        atr = float(warmup["atr"].iloc[-1])
+        try:
+            atr = _f(warmup["atr"].iloc[-1])
+        except Exception:
+            atr = 0.0
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
         unit = "归一化点" if self.prompt_builder is not None else "点"
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
@@ -145,6 +149,8 @@ class AIDecider:
             plan_kw["daily_df"] = self.daily_provider(warmup)
         if "sector_ctx" in plan_sig and self.sector_context is not None:
             plan_kw["sector_ctx"] = self.sector_context
+        if "price_scale" in plan_sig:
+            plan_kw["price_scale"] = _ctx_price_scale(warmup)
         system, user = plan_fn(warmup, **plan_kw)       # 辅助数据放在最新K线之前
 
         self._begin_turn("plan", system, user)
@@ -153,15 +159,14 @@ class AIDecider:
         self.last_trace["raw_output"] = raw
         if d is None:
             # 兜底：用 warmup 高低点，周期默认震荡
-            upper = float(warmup["high"].tail(50).max())
-            lower = float(warmup["low"].tail(50).min())
+            upper, lower = _fallback_zone(warmup, atr)
             self.last_cycle = "震荡区间"
             self._end_turn()
             return ZonePlan("震荡区间", upper, lower, reason="模型两次未返回有效区间，使用近期高低点")
 
         def _parse(dd):
-            cyc = dd.get("cycle", "震荡区间")
-            cyc = cyc if cyc in C.CYCLES else "震荡区间"
+            raw_cyc = dd.get("cycle", "震荡区间")
+            cyc = raw_cyc if isinstance(raw_cyc, str) and raw_cyc in C.CYCLES else "震荡区间"
             # skip>0 时不要求给出正区间，缺失的 upper/lower 默认 0.0。
             up, lo = _f(dd.get("upper")), _f(dd.get("lower"))
             if up < lo:
@@ -194,12 +199,25 @@ class AIDecider:
                     break
             # 重画后仍太窄且 AI 没主动跳 -> 当铁丝网跳过
             if skip == 0 and (upper - lower) < min_width:
-                skip = C.SKIP_MIN
-                d = dict(d)
-                d["reason"] = (f"区间仅 {upper - lower:.2f} {unit}宽，"
-                               f"不足 {min_width:.2f} {unit}({C.MIN_TP1_ATR} ATR)，按铁丝网跳过")
+                if upper > 0.0 and lower > 0.0 and upper > lower:
+                    skip = C.SKIP_MIN
+                    d = dict(d)
+                    d["reason"] = (f"区间仅 {upper - lower:.2f} {unit}宽，"
+                                   f"不足 {min_width:.2f} {unit}({C.MIN_TP1_ATR} ATR)，按铁丝网跳过")
+                else:
+                    # 模型始终给 NaN/Inf/0 价位：不能带着非法区间进入 skip 模式，
+                    # 用近期真实高低点兜底成可用的有限正区间。
+                    upper, lower = _fallback_zone(warmup, atr)
+                    d = dict(d)
+                    d["reason"] = (str(d.get("reason", "")) + " 模型价位非法，使用近期高低点兜底。").strip()
 
         self.last_cycle = cycle
+        # skip>0 的 plan 允许 upper/lower=0；正常 plan 必须带可用的有限正区间。
+        # 模型给了非法价位时仍走同一兜底，绝不让 NaN/Inf/0 区间进入引擎。
+        if skip == 0 and (upper <= 0.0 or lower <= 0.0 or upper <= lower):
+            upper, lower = _fallback_zone(warmup, atr)
+            d = dict(d)
+            d["reason"] = (str(d.get("reason", "")) + " 模型价位非法，使用近期高低点兜底。").strip()
         self._end_turn()
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
                         reason=str(d.get("reason", "")), skip=skip)
@@ -227,22 +245,34 @@ class AIDecider:
             cards_text = self.card_provider(cycle, self.around_time, **kwargs) or ""
         if self.state_formatter is not None:
             cur_td = None
-            if "trade_date" in ctx.columns and len(ctx) > 0 and pd.notna(ctx["trade_date"].iloc[-1]):
-                cur_td = int(ctx["trade_date"].iloc[-1])
+            latest_bar = None
+            if len(ctx) > 0:
+                latest_bar = ctx.iloc[-1]
+                if "trade_date" in ctx.columns and pd.notna(ctx["trade_date"].iloc[-1]):
+                    try:
+                        cur_td = int(ctx["trade_date"].iloc[-1])
+                    except (TypeError, ValueError, OverflowError):
+                        cur_td = None
             try:
                 sf_params = inspect.signature(self.state_formatter).parameters
+                sf_kwargs = {}
                 if "current_trade_date" in sf_params:
-                    state_text = self.state_formatter(state, current_trade_date=cur_td)
-                else:
-                    state_text = self.state_formatter(state)
+                    sf_kwargs["current_trade_date"] = cur_td
+                if "latest_bar" in sf_params:
+                    sf_kwargs["latest_bar"] = latest_bar
+                if "price_scale" in sf_params:
+                    sf_kwargs["price_scale"] = _ctx_price_scale(ctx)
+                state_text = self.state_formatter(state, **sf_kwargs)
             except (TypeError, ValueError):
-                state_text = self.state_formatter(state)
+                try:
+                    state_text = self.state_formatter(state)
+                except Exception:
+                    state_text = P.state_to_text(state)
         else:
             state_text = P.state_to_text(state)
         # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
-        atr = 0.0
         try:
-            atr = float(ctx["atr"].iloc[-1])
+            atr = _f(ctx["atr"].iloc[-1])
         except Exception:
             atr = 0.0
         min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
@@ -259,6 +289,8 @@ class AIDecider:
             dec_kw["daily_df"] = self.daily_provider(ctx)
         if "sector_ctx" in dec_sig and self.sector_context is not None:
             dec_kw["sector_ctx"] = self.sector_context
+        if "price_scale" in dec_sig:
+            dec_kw["price_scale"] = _ctx_price_scale(ctx)
         system, user = dec_fn(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
@@ -316,15 +348,27 @@ class AIDecider:
         if rep_cycle in C.CYCLES:
             self.last_cycle = rep_cycle
         norm_cycle = rep_cycle if rep_cycle in C.CYCLES else cycle
+        side = d.get("side", "") or ""
+        entry = _f(d.get("entry"))
+        sl = _f(d.get("sl"))
+        tp1 = _f(d.get("tp1"))
+        tp2 = _f(d.get("tp2"))
+        # 开仓单的 TP2 绝不允许缺失/非有限/低于 TP1；无法确认时安全回退为 TP1。
+        if action in ("place_stop", "place_limit") and side == "buy":
+            if tp1 > 0.0 and (tp2 <= 0.0 or tp2 < tp1):
+                tp2 = tp1
+            elif tp2 > 0.0 and tp1 <= 0.0:
+                # 缺少 TP1 的非法开仓单不能借 TP2 造出一个不可执行的组合。
+                tp2 = 0.0
         return BarDecision(
             action=action,
             market_context=self.market_context,
             flow_effect=str(d.get('flow_effect') or 'none')[:240] if self.market_context else '',
-            side=d.get("side", "") or "",
-            entry=_f(d.get("entry")),
-            sl=_f(d.get("sl")),
-            tp1=_f(d.get("tp1")),
-            tp2=_f(d.get("tp2")),
+            side=side,
+            entry=entry,
+            sl=sl,
+            tp1=tp1,
+            tp2=tp2,
             cycle=norm_cycle,
             upper=_f(d.get("upper")),
             lower=_f(d.get("lower")),
@@ -366,10 +410,7 @@ def _parse_plan_json(text: str) -> dict:
     data = llm.extract_json(text)
     if not isinstance(data, dict):
         raise ValueError("开局区间必须是 JSON 对象")
-    try:
-        skip = int(data.get("skip") or 0)
-    except (TypeError, ValueError):
-        skip = 0
+    skip = _clip_skip(data.get("skip", 0))
     if skip > 0:
         # 主动跳过时允许没有 upper/lower（或为 0），由 plan() 的 _parse 兜底 0.0。
         data["upper"] = data.get("upper", 0.0)
@@ -387,19 +428,97 @@ def _parse_plan_json(text: str) -> dict:
 
 
 def _f(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
+    """把模型价格转成有限正数；bool/NaN/Inf/<=0 一律视为无效并返回 0.0。"""
+    if v is None or isinstance(v, (bool, np.bool_)):
         return 0.0
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return x if math.isfinite(x) and x > 0.0 else 0.0
 
 
 def _clip_skip(v) -> int:
     """AI 给的 skip 根数，夹在 [SKIP_MIN, SKIP_MAX]；0 或非法=不跳。"""
+    if v is None or isinstance(v, (bool, np.bool_)):
+        return 0
     try:
-        sv = int(v or 0)
-    except (TypeError, ValueError):
+        fv = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(fv) or fv <= 0.0:
+        return 0
+    try:
+        sv = int(fv)
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(C.SKIP_MIN, min(C.SKIP_MAX, sv)) if sv > 0 else 0
+
+
+def _ctx_price_scale(frame: pd.DataFrame) -> float | None:
+    """读取 AnonymizedDeciderWrapper 写在 DataFrame.attrs 上的归一化比例。"""
+    try:
+        scale = float(frame.attrs.get("price_scale"))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return scale if math.isfinite(scale) and scale > 0.0 else None
+
+
+def _fallback_zone(warmup: pd.DataFrame, atr: float = 0.0) -> tuple[float, float]:
+    """模型两次失败时的安全区间：只使用有限正数，且保证 upper > lower。"""
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    try:
+        tail = warmup.tail(50)
+    except Exception:
+        tail = None
+
+    def _collect(col: str) -> list[float]:
+        if tail is None or col not in tail.columns:
+            return []
+        out: list[float] = []
+        for raw in tail[col].tolist():
+            val = _f(raw)
+            if val > 0.0:
+                out.append(val)
+        return out
+
+    highs = _collect("high")
+    lows = _collect("low")
+    closes = _collect("close")
+    base = closes[-1] if closes else (highs[-1] if highs else 100.0)
+    if not math.isfinite(base) or base <= 0.0:
+        base = 100.0
+
+    upper = max(highs) if highs else base
+    lower = min(lows) if lows else base
+    if not math.isfinite(upper) or upper <= 0.0:
+        upper = base
+    if not math.isfinite(lower) or lower <= 0.0:
+        lower = base
+    if upper < lower:
+        upper, lower = lower, upper
+
+    if upper <= lower:
+        try:
+            pad = max(abs(base) * 0.01, _f(atr))
+        except (TypeError, ValueError, OverflowError):
+            pad = abs(base) * 0.01
+        if not math.isfinite(pad) or pad <= 0.0:
+            pad = max(abs(base) * 0.01, 0.01)
+        upper = base + pad
+        lower = base - pad
+        if not math.isfinite(lower) or lower <= 0.0:
+            lower = base * 0.5
+        if not math.isfinite(upper) or upper <= lower:
+            upper = lower + max(abs(base) * 0.01, 0.01)
+
+    # 最后一道 fail-safe：任何异常路径都不能把 NaN/Inf/非正数交给引擎。
+    if (not math.isfinite(upper) or not math.isfinite(lower)
+            or upper <= 0.0 or lower <= 0.0 or upper <= lower):
+        upper, lower = 101.0, 99.0
+    return float(upper), float(lower)
 
 
 if __name__ == "__main__":
